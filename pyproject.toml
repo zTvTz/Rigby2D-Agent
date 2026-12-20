@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rigby2d-agent"
+version = "0.1.0"
+description = "Rigby2D Dynamic Expert Agent"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2,<3",
+    "jsonschema>=4.26,<5"
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
