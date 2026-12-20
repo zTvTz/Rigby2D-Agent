@@ -19,13 +19,14 @@ READ_ONLY = {
 
 
 class FakeRuntime:
-    def __init__(self, project_result=None, annotations=None, error=None):
+    def __init__(self, project_result=None, annotations=None, error=None, list_error=None):
         self.project_result = project_result or {
             "valid": True,
             "bones": 3,
         }
         self.annotations = annotations or {}
         self.error = error
+        self.list_error = list_error
         self.calls = []
 
         self.tools = {
@@ -43,6 +44,8 @@ class FakeRuntime:
         }
 
     def list_tools(self):
+        if self.list_error:
+            raise self.list_error
         return list(self.tools.values())
 
     def get_tool(self, name):
@@ -174,6 +177,16 @@ async def test_tool_exception_does_not_report_success(tmp_path):
     assert result["status"] == "needs_review"
     assert result["errors"]
     assert result["status"] != "passed"
+
+
+@pytest.mark.asyncio
+async def test_list_tools_exception_needs_review(tmp_path):
+    project = tmp_path / "Character.rigby"
+    project.write_text("test", encoding="utf-8")
+    runtime = FakeRuntime(list_error=RuntimeError("MCP offline"))
+    result = await TaskVerifier(runtime).verify("Inspect project", str(project))
+    assert result["status"] == "needs_review"
+    assert "Unable to list MCP tools" in result["errors"][0]
 
 
 @pytest.mark.asyncio

@@ -11,12 +11,19 @@ from rigby2d_agent.tool_execution_loop import (
 )
 
 
-def retrieval():
+READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+}
+
+
+def retrieval(annotations=READ_ONLY):
     return {
         "selected": [
             {
                 "name": "inspect_project",
                 "description": "Inspect project.",
+                "annotations": annotations,
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -51,9 +58,13 @@ class FakeLLM:
 
 
 class FakeMCP:
-    def __init__(self, error=None):
+    def __init__(self, error=None, annotations=READ_ONLY):
         self.calls = []
         self.error = error
+        self.annotations = annotations
+
+    def get_tool(self, name):
+        return {"name": name, "annotations": self.annotations}
 
     async def call_tool(self, name, arguments):
         self.calls.append((name, arguments))
@@ -281,6 +292,67 @@ async def test_unlisted_tool_is_never_executed():
 
     assert result.tool_calls_failed == 1
     assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_write_tool_is_blocked_by_default():
+    annotations = {"readOnlyHint": False, "destructiveHint": False}
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = FakeMCP(annotations=annotations)
+    loop = ToolExecutionLoop(llm, mcp, retrieval(annotations))
+    result = await loop.run("Edit project.", "Expert.")
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+    tool_messages = [item for item in result.messages if item.role == "tool"]
+    assert any("permission_denied" in item.content for item in tool_messages)
+
+
+@pytest.mark.asyncio
+async def test_write_tool_runs_when_project_edits_are_enabled():
+    annotations = {"readOnlyHint": False, "destructiveHint": False}
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = FakeMCP(annotations=annotations)
+    loop = ToolExecutionLoop(llm, mcp, retrieval(annotations), allow_project_edits=True)
+    result = await loop.run("Edit project.", "Expert.")
+    assert result.tool_calls_succeeded == 1
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_destructive_tool_requires_both_permissions():
+    annotations = {"readOnlyHint": False, "destructiveHint": True}
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = FakeMCP(annotations=annotations)
+    loop = ToolExecutionLoop(llm, mcp, retrieval(annotations), allow_project_edits=True)
+    result = await loop.run("Convert project.", "Expert.")
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_destructive_tool_runs_only_when_both_permissions_enabled():
+    annotations = {"readOnlyHint": False, "destructiveHint": True}
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = FakeMCP(annotations=annotations)
+    loop = ToolExecutionLoop(
+        llm, mcp, retrieval(annotations),
+        allow_project_edits=True, allow_destructive_actions=True,
+    )
+    result = await loop.run("Convert project.", "Expert.")
+    assert result.tool_calls_succeeded == 1
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_annotations_are_denied():
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = FakeMCP(annotations=None)
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+    tool_messages = [item for item in result.messages if item.role == "tool"]
+    assert any("permission_denied" in item.content for item in tool_messages)
 
 
 @pytest.mark.asyncio

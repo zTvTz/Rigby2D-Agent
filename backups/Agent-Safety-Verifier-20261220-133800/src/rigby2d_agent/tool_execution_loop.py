@@ -1,0 +1,365 @@
+"""Multi-round execution loop for Rigby2D MCP tools."""
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from rigby2d_agent.llm_client import (
+    LLMMessage,
+    LLMRequest,
+    LLMResponse,
+    ToolSpec,
+)
+from rigby2d_agent.mcp_runtime import MCPRuntimeError
+from rigby2d_agent.tool_validator import (
+    ToolValidationError,
+    ToolValidator,
+)
+
+
+class ToolExecutionError(Exception):
+    """Raised when the execution loop receives an invalid response."""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecutionResult:
+    """Final state of one execution-loop run."""
+
+    status: str
+    final_message: str | None
+    messages: tuple[LLMMessage, ...]
+    rounds: int
+    tool_calls: int
+    tool_calls_succeeded: int
+    tool_calls_failed: int
+    finish_reason: str | None = None
+
+    @property
+    def acceptance_required(self) -> bool:
+        """Task-level verification is performed by a separate component."""
+        return self.status == "model_completed"
+
+
+class ToolExecutionLoop:
+    """Run model responses and authorized MCP tools in sequential rounds."""
+
+    def __init__(
+        self,
+        llm_client,
+        mcp_runtime,
+        retrieval: Mapping[str, Any],
+        *,
+        max_rounds: int = 8,
+        max_tool_calls: int = 32,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+    ):
+        if not callable(getattr(llm_client, "complete", None)):
+            raise TypeError("llm_client must implement complete().")
+
+        if not callable(getattr(mcp_runtime, "call_tool", None)):
+            raise TypeError("mcp_runtime must implement call_tool().")
+
+        if isinstance(max_rounds, bool) or not isinstance(max_rounds, int):
+            raise TypeError("max_rounds must be an integer.")
+
+        if isinstance(max_tool_calls, bool) or not isinstance(max_tool_calls, int):
+            raise TypeError("max_tool_calls must be an integer.")
+
+        if max_rounds <= 0:
+            raise ValueError("max_rounds must be positive.")
+
+        if max_tool_calls <= 0:
+            raise ValueError("max_tool_calls must be positive.")
+
+        self.llm_client = llm_client
+        self.mcp_runtime = mcp_runtime
+        self.validator = ToolValidator(retrieval)
+
+        self.max_rounds = max_rounds
+        self.max_tool_calls = max_tool_calls
+        self.temperature = temperature
+        self.max_output_tokens = max_output_tokens
+
+        self.tools = tuple(
+            ToolSpec(
+                name=item["name"],
+                description=item.get("description", ""),
+                input_schema=item["inputSchema"],
+            )
+            for item in retrieval["selected"]
+        )
+
+    @staticmethod
+    def _fingerprint(tool_name: str, arguments: Any) -> str:
+        """Build a stable key for detecting repeated failed calls."""
+        try:
+            encoded = json.dumps(
+                arguments,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            encoded = repr(arguments)
+
+        return f"{tool_name}:{encoded}"
+
+    @staticmethod
+    def _serialize(value: Any) -> str:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            default=str,
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _tool_message(tool_call, payload: Mapping[str, Any]) -> LLMMessage:
+        return LLMMessage(
+            role="tool",
+            name=tool_call.name,
+            tool_call_id=tool_call.id,
+            content=ToolExecutionLoop._serialize(payload),
+        )
+
+    @staticmethod
+    def _error_payload(
+        error_type: str,
+        message: str,
+        *,
+        repeated: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_type": error_type,
+            "message": message,
+            "repeated_failure_blocked": repeated,
+        }
+
+    def _result(
+        self,
+        status: str,
+        messages: list[LLMMessage],
+        rounds: int,
+        calls: int,
+        succeeded: int,
+        failed: int,
+        final_message: str | None = None,
+        finish_reason: str | None = None,
+    ) -> ToolExecutionResult:
+        return ToolExecutionResult(
+            status=status,
+            final_message=final_message,
+            messages=tuple(messages),
+            rounds=rounds,
+            tool_calls=calls,
+            tool_calls_succeeded=succeeded,
+            tool_calls_failed=failed,
+            finish_reason=finish_reason,
+        )
+
+    async def run(
+        self,
+        task: str,
+        system_prompt: str,
+    ) -> ToolExecutionResult:
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError("task must be a non-empty string.")
+
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            raise ValueError("system_prompt must be a non-empty string.")
+
+        messages = [
+            LLMMessage(role="system", content=system_prompt),
+            LLMMessage(role="user", content=task),
+        ]
+
+        rounds = 0
+        calls = 0
+        succeeded = 0
+        failed = 0
+
+        seen_ids = set()
+        failed_fingerprints = set()
+
+        for _ in range(self.max_rounds):
+            request = LLMRequest(
+                messages=tuple(messages),
+                tools=self.tools,
+                temperature=self.temperature,
+                max_output_tokens=self.max_output_tokens,
+            )
+
+            response = await self.llm_client.complete(request)
+            rounds += 1
+
+            if not isinstance(response, LLMResponse):
+                raise ToolExecutionError(
+                    "LLM client must return an LLMResponse."
+                )
+
+            assistant_message = response.message
+
+            if assistant_message.role != "assistant":
+                raise ToolExecutionError(
+                    "LLM response must contain an assistant message."
+                )
+
+            messages.append(assistant_message)
+
+            tool_calls = assistant_message.tool_calls
+
+            if not tool_calls:
+                if response.finish_reason == "length":
+                    return self._result(
+                        "incomplete",
+                        messages,
+                        rounds,
+                        calls,
+                        succeeded,
+                        failed,
+                        assistant_message.content,
+                        response.finish_reason,
+                    )
+
+                return self._result(
+                    "model_completed",
+                    messages,
+                    rounds,
+                    calls,
+                    succeeded,
+                    failed,
+                    assistant_message.content,
+                    response.finish_reason,
+                )
+
+            current_ids = set()
+
+            for tool_call in tool_calls:
+                if tool_call.id in seen_ids or tool_call.id in current_ids:
+                    raise ToolExecutionError(
+                        f"Duplicate tool call ID: {tool_call.id}"
+                    )
+                current_ids.add(tool_call.id)
+
+            seen_ids.update(current_ids)
+
+            for index, tool_call in enumerate(tool_calls):
+                if calls >= self.max_tool_calls:
+                    for remaining in tool_calls[index:]:
+                        messages.append(
+                            self._tool_message(
+                                remaining,
+                                self._error_payload(
+                                    "tool_call_limit",
+                                    "Maximum tool call count reached. "
+                                    "This call was not executed.",
+                                ),
+                            )
+                        )
+
+                    return self._result(
+                        "max_tool_calls",
+                        messages,
+                        rounds,
+                        calls,
+                        succeeded,
+                        failed,
+                    )
+
+                calls += 1
+                fingerprint = self._fingerprint(
+                    tool_call.name,
+                    tool_call.arguments,
+                )
+
+                if fingerprint in failed_fingerprints:
+                    failed += 1
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload(
+                                "repeated_failure",
+                                "The same tool and arguments have already "
+                                "failed. Repeating this call is blocked. "
+                                "Change the arguments or choose another "
+                                "recovery strategy.",
+                                repeated=True,
+                            ),
+                        )
+                    )
+                    continue
+
+                try:
+                    self.validator.validate_call(tool_call)
+
+                    result = await self.mcp_runtime.call_tool(
+                        tool_call.name,
+                        dict(tool_call.arguments),
+                    )
+
+                    if not isinstance(result, Mapping):
+                        raise ToolExecutionError(
+                            "MCP call_tool() must return a mapping."
+                        )
+
+                    if result.get("isError"):
+                        raise MCPRuntimeError(
+                            self._serialize(result)
+                        )
+
+                    payload = {
+                        "ok": True,
+                        "result": result,
+                    }
+
+                    messages.append(
+                        self._tool_message(tool_call, payload)
+                    )
+                    succeeded += 1
+
+                except ToolValidationError as exc:
+                    failed_fingerprints.add(fingerprint)
+                    failed += 1
+
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload(
+                                "validation_error",
+                                str(exc),
+                            ),
+                        )
+                    )
+
+                except Exception as exc:
+                    failed_fingerprints.add(fingerprint)
+                    failed += 1
+
+                    error_type = (
+                        "mcp_error"
+                        if isinstance(exc, MCPRuntimeError)
+                        else "execution_error"
+                    )
+
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload(
+                                error_type,
+                                f"{type(exc).__name__}: {exc}",
+                            ),
+                        )
+                    )
+
+        return self._result(
+            "max_rounds",
+            messages,
+            rounds,
+            calls,
+            succeeded,
+            failed,
+        )

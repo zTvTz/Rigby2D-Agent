@@ -69,7 +69,7 @@ class TaskVerifier:
 
         return (
             annotations.get("readOnlyHint") is True
-            and annotations.get("destructiveHint") is not True
+            and annotations.get("destructiveHint") is False
         )
 
     @staticmethod
@@ -198,7 +198,8 @@ class TaskVerifier:
                 and isinstance(item.get("name"), str)
             }
         except Exception as exc:
-            result["status"] = "failed"
+            # MCP availability failures do not prove project failure.
+            result["status"] = "needs_review"
             result["errors"].append(
                 f"Unable to list MCP tools: {type(exc).__name__}: {exc}"
             )
@@ -404,8 +405,8 @@ class TaskVerifier:
                 self._record(
                     result,
                     name,
-                    "failed",
-                    f"工具调用或结果处理失败：{type(exc).__name__}: {exc}",
+                    "unknown",
+                    f"工具调用或结果处理异常，无法完成验收：{type(exc).__name__}: {exc}",
                 )
 
         if validation_explicitly_failed:

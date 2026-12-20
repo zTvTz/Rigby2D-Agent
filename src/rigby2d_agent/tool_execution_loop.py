@@ -22,6 +22,10 @@ class ToolExecutionError(Exception):
     """Raised when the execution loop receives an invalid response."""
 
 
+class ToolPermissionError(ToolExecutionError):
+    """Raised when a tool is blocked by the execution permission policy."""
+
+
 @dataclass(frozen=True, slots=True)
 class ToolExecutionResult:
     """Final state of one execution-loop run."""
@@ -54,12 +58,23 @@ class ToolExecutionLoop:
         max_tool_calls: int = 32,
         temperature: float | None = None,
         max_output_tokens: int | None = None,
+        allow_project_edits: bool = False,
+        allow_destructive_actions: bool = False,
     ):
         if not callable(getattr(llm_client, "complete", None)):
             raise TypeError("llm_client must implement complete().")
 
         if not callable(getattr(mcp_runtime, "call_tool", None)):
             raise TypeError("mcp_runtime must implement call_tool().")
+
+        if not callable(getattr(mcp_runtime, "get_tool", None)):
+            raise TypeError("mcp_runtime must implement get_tool().")
+
+        if not isinstance(allow_project_edits, bool):
+            raise TypeError("allow_project_edits must be a bool.")
+
+        if not isinstance(allow_destructive_actions, bool):
+            raise TypeError("allow_destructive_actions must be a bool.")
 
         if isinstance(max_rounds, bool) or not isinstance(max_rounds, int):
             raise TypeError("max_rounds must be an integer.")
@@ -81,6 +96,8 @@ class ToolExecutionLoop:
         self.max_tool_calls = max_tool_calls
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
+        self.allow_project_edits = allow_project_edits
+        self.allow_destructive_actions = allow_destructive_actions
 
         self.tools = tuple(
             ToolSpec(
@@ -90,6 +107,28 @@ class ToolExecutionLoop:
             )
             for item in retrieval["selected"]
         )
+
+    @staticmethod
+    def _permission_allowed(
+        tool: Mapping[str, Any],
+        *,
+        allow_project_edits: bool,
+        allow_destructive_actions: bool,
+    ) -> bool:
+        "Fail closed unless runtime annotations prove permission."
+        annotations = tool.get("annotations")
+        if not isinstance(annotations, Mapping):
+            return False
+
+        read_only = annotations.get("readOnlyHint")
+        destructive = annotations.get("destructiveHint")
+        if not isinstance(read_only, bool) or not isinstance(destructive, bool):
+            return False
+        if read_only:
+            return destructive is False
+        if destructive:
+            return allow_project_edits and allow_destructive_actions
+        return allow_project_edits
 
     @staticmethod
     def _fingerprint(tool_name: str, arguments: Any) -> str:
@@ -296,6 +335,29 @@ class ToolExecutionLoop:
                 try:
                     self.validator.validate_call(tool_call)
 
+                    # Use the authoritative current runtime definition.
+                    try:
+                        runtime_tool = self.mcp_runtime.get_tool(tool_call.name)
+                    except Exception as exc:
+                        raise ToolPermissionError(
+                            f"Unable to verify permissions for {tool_call.name!r}: "
+                            f"{type(exc).__name__}: {exc}"
+                        ) from exc
+
+                    if not isinstance(runtime_tool, Mapping):
+                        raise ToolPermissionError("Runtime tool definition is not a mapping.")
+                    if runtime_tool.get("name") != tool_call.name:
+                        raise ToolPermissionError("Runtime tool definition name mismatch.")
+                    if not self._permission_allowed(
+                        runtime_tool,
+                        allow_project_edits=self.allow_project_edits,
+                        allow_destructive_actions=self.allow_destructive_actions,
+                    ):
+                        raise ToolPermissionError(
+                            f"Permission denied for tool {tool_call.name!r}: "
+                            "missing or insufficient MCP annotations/permissions."
+                        )
+
                     result = await self.mcp_runtime.call_tool(
                         tool_call.name,
                         dict(tool_call.arguments),
@@ -320,6 +382,16 @@ class ToolExecutionLoop:
                         self._tool_message(tool_call, payload)
                     )
                     succeeded += 1
+
+                except ToolPermissionError as exc:
+                    failed_fingerprints.add(fingerprint)
+                    failed += 1
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload("permission_denied", str(exc)),
+                        )
+                    )
 
                 except ToolValidationError as exc:
                     failed_fingerprints.add(fingerprint)
