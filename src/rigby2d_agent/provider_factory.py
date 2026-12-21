@@ -29,6 +29,15 @@ PROVIDER_DEFAULTS = {
         "model_env": "RIGBY_GROQ_MODEL",
         "base_env": "RIGBY_GROQ_BASE_URL",
     },
+    "cloudflare": {
+        "base_url_prefix": (
+            "https://api.cloudflare.com/client/v4/accounts"
+        ),
+        "key_names": ("CLOUDFLARE_API_TOKEN",),
+        "model_env": "RIGBY_CLOUDFLARE_MODEL",
+        "base_env": "RIGBY_CLOUDFLARE_BASE_URL",
+        "account_id_env": "CLOUDFLARE_ACCOUNT_ID",
+    },
     "siliconflow": {
         "base_url": "https://api.siliconflow.com/v1",
         "key_names": ("SILICONFLOW_API_KEY",),
@@ -41,6 +50,7 @@ DEFAULT_PROVIDER_ORDER = (
     "openrouter",
     "modelscope",
     "groq",
+    "cloudflare",
     "siliconflow",
 )
 
@@ -57,6 +67,45 @@ def _first_value(environment, names):
             return value.strip()
 
     return None
+
+
+def _resolve_base_url(name, config, environment):
+    override = environment.get(config["base_env"])
+
+    if isinstance(override, str) and override.strip():
+        return override.strip()
+
+    account_id_env = config.get("account_id_env")
+
+    if account_id_env:
+        account_id = environment.get(account_id_env)
+
+        if not isinstance(account_id, str) or not account_id.strip():
+            raise ProviderConfigurationError(
+                f"{account_id_env} is required when the "
+                f"{name} provider is configured."
+            )
+
+        account_id = account_id.strip()
+
+        if (
+            len(account_id) != 32
+            or not all(
+                character in "0123456789abcdefABCDEF"
+                for character in account_id
+            )
+        ):
+            raise ProviderConfigurationError(
+                f"{account_id_env} must be a 32-character "
+                "hexadecimal Cloudflare account ID."
+            )
+
+        return (
+            f"{config['base_url_prefix']}/"
+            f"{account_id}/ai/v1"
+        )
+
+    return config["base_url"]
 
 
 def build_model_router_from_env(
@@ -82,6 +131,7 @@ def build_model_router_from_env(
     canonical_model_id = canonical_model_id.strip()
 
     order_value = environment.get("RIGBY_PROVIDER_ORDER")
+
     if order_value:
         provider_order = tuple(
             item.strip().lower()
@@ -105,6 +155,7 @@ def build_model_router_from_env(
         name for name in provider_order
         if name not in PROVIDER_DEFAULTS
     ]
+
     if unknown:
         raise ProviderConfigurationError(
             f"Unknown providers: {unknown}"
@@ -114,6 +165,7 @@ def build_model_router_from_env(
 
     for name in provider_order:
         config = PROVIDER_DEFAULTS[name]
+
         api_key = _first_value(
             environment,
             config["key_names"],
@@ -130,16 +182,18 @@ def build_model_router_from_env(
                 f"{config['key_names'][0]} is configured."
             )
 
-        base_url = environment.get(config["base_env"])
-        if not isinstance(base_url, str) or not base_url.strip():
-            base_url = config["base_url"]
+        base_url = _resolve_base_url(
+            name,
+            config,
+            environment,
+        )
 
         client = OpenAICompatibleClient(
             provider=name,
             api_model_id=api_model_id.strip(),
             canonical_model_id=canonical_model_id,
             api_key=api_key,
-            base_url=base_url.strip(),
+            base_url=base_url,
             timeout=request_timeout,
         )
 

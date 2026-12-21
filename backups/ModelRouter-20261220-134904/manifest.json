@@ -1,0 +1,7 @@
+{
+  "existing_before_install": [],
+  "created_by_install": [
+    "src/rigby2d_agent/model_router.py",
+    "tests/test_model_router.py"
+  ]
+}
