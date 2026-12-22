@@ -1,0 +1,574 @@
+"""Versioned, persistent task state for Rigby2D Agent."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+import json
+import os
+import re
+import tempfile
+import threading
+
+
+SCHEMA_VERSION = "1.0"
+
+TASK_STATUSES = frozenset({
+    "created", "planning", "executing", "needs_review",
+    "completed", "failed", "blocked", "cancelled",
+})
+
+STEP_STATUSES = frozenset({
+    "pending", "ready", "running", "completed", "failed", "blocked",
+})
+
+TASK_TRANSITIONS = {
+    "created": {"planning", "failed", "blocked", "cancelled"},
+    "planning": {"executing", "failed", "blocked", "cancelled"},
+    "executing": {"needs_review", "failed", "blocked", "cancelled"},
+    "needs_review": {"completed", "failed", "blocked", "cancelled", "executing"},
+    "blocked": {"planning", "executing", "cancelled"},
+    "failed": {"planning", "cancelled"},
+    "completed": set(),
+    "cancelled": set(),
+}
+
+STEP_TRANSITIONS = {
+    "pending": {"ready", "blocked"},
+    "ready": {"running", "blocked"},
+    "running": {"completed", "failed", "blocked"},
+    "failed": {"ready", "blocked"},
+    "blocked": {"ready"},
+    "completed": set(),
+}
+
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+class TaskStateError(RuntimeError):
+    """Invalid task state, transition, or persistence operation."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_copy(value: Any, name: str) -> Any:
+    try:
+        encoded = json.dumps(
+            value, ensure_ascii=False, allow_nan=False,
+            separators=(",", ":"),
+        )
+        return json.loads(encoded)
+    except (TypeError, ValueError) as exc:
+        raise TaskStateError(f"{name} must be JSON serializable: {exc}") from exc
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise TaskStateError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _lock_for(path: Path) -> threading.RLock:
+    key = str(path.resolve()).casefold()
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.RLock())
+
+
+@dataclass(frozen=True, slots=True)
+class TaskState:
+    schema_version: str
+    task_id: str
+    revision: int
+    status: str
+    execution_status: str
+    task_definition: dict[str, Any] | None
+    plan: dict[str, Any] | None
+    steps: tuple[dict[str, Any], ...]
+    replans: int
+    tool_calls: int
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "task_id": self.task_id,
+            "revision": self.revision,
+            "status": self.status,
+            "execution_status": self.execution_status,
+            "task_definition": _json_copy(self.task_definition, "task_definition"),
+            "plan": _json_copy(self.plan, "plan"),
+            "steps": [_json_copy(item, "step") for item in self.steps],
+            "replans": self.replans,
+            "tool_calls": self.tool_calls,
+            "errors": list(self.errors),
+            "warnings": list(self.warnings),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "TaskState":
+        if not isinstance(data, Mapping):
+            raise TaskStateError("Task state must be a mapping.")
+
+        expected = {
+            "schema_version", "task_id", "revision", "status",
+            "execution_status", "task_definition", "plan", "steps",
+            "replans", "tool_calls", "errors", "warnings",
+            "created_at", "updated_at",
+        }
+        if set(data) != expected:
+            missing = sorted(expected - set(data))
+            extra = sorted(set(data) - expected)
+            raise TaskStateError(
+                f"Invalid state fields; missing={missing}, extra={extra}"
+            )
+
+        if data["schema_version"] != SCHEMA_VERSION:
+            raise TaskStateError(
+                f"Unsupported schema version: {data['schema_version']}"
+            )
+
+        task_id = data["task_id"]
+        if not isinstance(task_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", task_id
+        ):
+            raise TaskStateError("Invalid task_id.")
+
+        for name in ("revision", "replans", "tool_calls"):
+            value = data[name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise TaskStateError(f"{name} must be a non-negative integer.")
+
+        if data["status"] not in TASK_STATUSES:
+            raise TaskStateError("Invalid task status.")
+
+        if not isinstance(data["execution_status"], str):
+            raise TaskStateError("execution_status must be a string.")
+
+        for name in ("task_definition", "plan"):
+            if data[name] is not None and not isinstance(data[name], dict):
+                raise TaskStateError(f"{name} must be a mapping or None.")
+            _json_copy(data[name], name)
+
+        if not isinstance(data["steps"], list):
+            raise TaskStateError("steps must be a list.")
+
+        steps = []
+        seen = set()
+        for item in data["steps"]:
+            if not isinstance(item, dict):
+                raise TaskStateError("Every step must be a mapping.")
+            required = {
+                "step_id", "objective", "depends_on", "status",
+                "tool_calls", "tool_calls_succeeded",
+                "tool_calls_failed", "final_message", "evidence", "error",
+            }
+            if set(item) != required:
+                raise TaskStateError("Invalid step fields.")
+
+            step_id = item["step_id"]
+            if not isinstance(step_id, str) or not step_id.strip():
+                raise TaskStateError("Invalid step_id.")
+            if step_id in seen:
+                raise TaskStateError(f"Duplicate step_id: {step_id}")
+            seen.add(step_id)
+
+            if not isinstance(item["objective"], str):
+                raise TaskStateError("Step objective must be a string.")
+            if item["status"] not in STEP_STATUSES:
+                raise TaskStateError("Invalid step status.")
+
+            dependencies = item["depends_on"]
+            if (
+                not isinstance(dependencies, list)
+                or any(not isinstance(x, str) or not x for x in dependencies)
+                or len(set(dependencies)) != len(dependencies)
+            ):
+                raise TaskStateError("Invalid step dependencies.")
+
+            for name in (
+                "tool_calls", "tool_calls_succeeded", "tool_calls_failed"
+            ):
+                value = item[name]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise TaskStateError(f"Invalid step counter: {name}.")
+
+            if not isinstance(item["final_message"], str):
+                raise TaskStateError("final_message must be a string.")
+            if item["evidence"] is not None and not isinstance(item["evidence"], dict):
+                raise TaskStateError("evidence must be a mapping or None.")
+            if item["error"] is not None and not isinstance(item["error"], str):
+                raise TaskStateError("error must be a string or None.")
+
+            steps.append(_json_copy(item, "step"))
+
+        ids = {item["step_id"] for item in steps}
+        for item in steps:
+            if item["step_id"] in item["depends_on"]:
+                raise TaskStateError("A step cannot depend on itself.")
+            unknown = set(item["depends_on"]) - ids
+            if unknown:
+                raise TaskStateError(
+                    f"Unknown dependencies for {item['step_id']}: {sorted(unknown)}"
+                )
+
+        for name in ("errors", "warnings"):
+            if (
+                not isinstance(data[name], list)
+                or any(not isinstance(x, str) for x in data[name])
+            ):
+                raise TaskStateError(f"{name} must be a list of strings.")
+
+        for name in ("created_at", "updated_at"):
+            if not isinstance(data[name], str) or not data[name]:
+                raise TaskStateError(f"{name} must be a non-empty string.")
+            try:
+                datetime.fromisoformat(data[name])
+            except ValueError as exc:
+                raise TaskStateError(f"Invalid timestamp: {name}") from exc
+
+        return cls(
+            schema_version=SCHEMA_VERSION,
+            task_id=task_id,
+            revision=data["revision"],
+            status=data["status"],
+            execution_status=data["execution_status"],
+            task_definition=_json_copy(data["task_definition"], "task_definition"),
+            plan=_json_copy(data["plan"], "plan"),
+            steps=tuple(steps),
+            replans=data["replans"],
+            tool_calls=data["tool_calls"],
+            errors=tuple(data["errors"]),
+            warnings=tuple(data["warnings"]),
+            created_at=data["created_at"],
+            updated_at=data["updated_at"],
+        )
+
+
+class TaskStateStore:
+    """Atomic JSON state store with optimistic revision checks."""
+
+    def __init__(self, directory: str | Path):
+        self.directory = Path(directory).expanduser().resolve()
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, task_id: str) -> Path:
+        if not isinstance(task_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", task_id
+        ):
+            raise TaskStateError("Invalid task_id.")
+        path = (self.directory / f"{task_id}.json").resolve()
+        if path.parent != self.directory:
+            raise TaskStateError("Task path escapes the state directory.")
+        return path
+
+    def exists(self, task_id: str) -> bool:
+        return self._path(task_id).is_file()
+
+    def create(
+        self,
+        task_id: str,
+        *,
+        task_definition: Mapping[str, Any] | None = None,
+        plan: Mapping[str, Any] | None = None,
+    ) -> TaskState:
+        path = self._path(task_id)
+        if task_definition is not None and not isinstance(task_definition, Mapping):
+            raise TaskStateError("task_definition must be a mapping.")
+        if plan is not None and not isinstance(plan, Mapping):
+            raise TaskStateError("plan must be a mapping.")
+
+        plan_copy = _json_copy(dict(plan), "plan") if plan is not None else None
+        raw_steps = plan_copy.get("steps", []) if plan_copy else []
+        if not isinstance(raw_steps, list):
+            raise TaskStateError("plan.steps must be a list.")
+
+        steps = []
+        for item in raw_steps:
+            if not isinstance(item, dict):
+                raise TaskStateError("Plan steps must be mappings.")
+            steps.append({
+                "step_id": item.get("step_id"),
+                "objective": item.get("objective", ""),
+                "depends_on": list(item.get("depends_on", [])),
+                "status": "pending",
+                "tool_calls": 0,
+                "tool_calls_succeeded": 0,
+                "tool_calls_failed": 0,
+                "final_message": "",
+                "evidence": None,
+                "error": None,
+            })
+
+        now = _now()
+        state = TaskState.from_dict({
+            "schema_version": SCHEMA_VERSION,
+            "task_id": task_id,
+            "revision": 0,
+            "status": "created",
+            "execution_status": "not_started",
+            "task_definition": (
+                _json_copy(dict(task_definition), "task_definition")
+                if task_definition is not None else None
+            ),
+            "plan": plan_copy,
+            "steps": steps,
+            "replans": 0,
+            "tool_calls": 0,
+            "errors": [],
+            "warnings": [],
+            "created_at": now,
+            "updated_at": now,
+        })
+
+        with _lock_for(path):
+            if path.exists():
+                raise TaskStateError(f"Task already exists: {task_id}")
+            self._write_atomic(path, state)
+        return state
+
+    def load(self, task_id: str) -> TaskState:
+        path = self._path(task_id)
+        with _lock_for(path):
+            if not path.is_file():
+                raise TaskStateError(f"Task state not found: {task_id}")
+            try:
+                raw = path.read_text(encoding="utf-8")
+                data = json.loads(raw, object_pairs_hook=_unique_pairs)
+            except TaskStateError:
+                raise
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise TaskStateError(f"Cannot read task state: {exc}") from exc
+            state = TaskState.from_dict(data)
+            if state.task_id != task_id:
+                raise TaskStateError("Task ID does not match the requested file.")
+            return state
+
+    def save(
+        self,
+        state: TaskState,
+        *,
+        expected_revision: int | None = None,
+    ) -> TaskState:
+        if not isinstance(state, TaskState):
+            raise TaskStateError("state must be TaskState.")
+        validated = TaskState.from_dict(state.to_dict())
+        path = self._path(validated.task_id)
+
+        with _lock_for(path):
+            if not path.is_file():
+                raise TaskStateError("Cannot update a missing task.")
+            current = self.load(validated.task_id)
+            if expected_revision is not None:
+                if (
+                    isinstance(expected_revision, bool)
+                    or not isinstance(expected_revision, int)
+                    or expected_revision < 0
+                ):
+                    raise TaskStateError("expected_revision must be non-negative.")
+                if current.revision != expected_revision:
+                    raise TaskStateError(
+                        f"Stale state revision: expected {expected_revision}, "
+                        f"current {current.revision}."
+                    )
+            if validated.revision != current.revision:
+                raise TaskStateError(
+                    "State revision must match the current stored revision."
+                )
+
+            updated = TaskState.from_dict({
+                **validated.to_dict(),
+                "revision": current.revision + 1,
+                "updated_at": _now(),
+            })
+            self._write_atomic(path, updated)
+            return updated
+
+    def transition_task(
+        self,
+        task_id: str,
+        new_status: str,
+        *,
+        execution_status: str | None = None,
+        expected_revision: int | None = None,
+    ) -> TaskState:
+        state = self.load(task_id)
+        if new_status not in TASK_TRANSITIONS.get(state.status, set()):
+            raise TaskStateError(
+                f"Invalid task transition: {state.status} -> {new_status}"
+            )
+        data = state.to_dict()
+        data["status"] = new_status
+        if execution_status is not None:
+            if not isinstance(execution_status, str):
+                raise TaskStateError("execution_status must be a string.")
+            data["execution_status"] = execution_status
+        return self.save(
+            TaskState.from_dict(data),
+            expected_revision=(
+                state.revision if expected_revision is None else expected_revision
+            ),
+        )
+
+    def transition_step(
+        self,
+        task_id: str,
+        step_id: str,
+        new_status: str,
+        *,
+        evidence: Mapping[str, Any] | None = None,
+        error: str | None = None,
+        final_message: str | None = None,
+        tool_calls: int | None = None,
+        tool_calls_succeeded: int | None = None,
+        tool_calls_failed: int | None = None,
+        expected_revision: int | None = None,
+    ) -> TaskState:
+        state = self.load(task_id)
+        data = state.to_dict()
+        steps = data["steps"]
+        index = next(
+            (i for i, item in enumerate(steps) if item["step_id"] == step_id),
+            None,
+        )
+        if index is None:
+            raise TaskStateError(f"Unknown step: {step_id}")
+
+        item = steps[index]
+        old_status = item["status"]
+        if new_status not in STEP_TRANSITIONS.get(old_status, set()):
+            raise TaskStateError(
+                f"Invalid step transition: {old_status} -> {new_status}"
+            )
+
+        if new_status == "ready":
+            completed = {
+                step["step_id"] for step in steps
+                if step["status"] == "completed"
+            }
+            missing = set(item["depends_on"]) - completed
+            if missing:
+                raise TaskStateError(
+                    f"Step dependencies are incomplete: {sorted(missing)}"
+                )
+
+        if new_status == "completed":
+            if not isinstance(evidence, Mapping):
+                raise TaskStateError("Completion requires evidence mapping.")
+            success_count = evidence.get("tool_calls_succeeded", 0)
+            message = final_message
+            if isinstance(success_count, bool) or not isinstance(success_count, int):
+                raise TaskStateError("Evidence success count must be an integer.")
+            if success_count < 1 or not isinstance(message, str) or not message.strip():
+                raise TaskStateError(
+                    "Completion requires successful tool evidence and final_message."
+                )
+
+        item["status"] = new_status
+        if evidence is not None:
+            item["evidence"] = _json_copy(dict(evidence), "evidence")
+        if error is not None:
+            if not isinstance(error, str):
+                raise TaskStateError("error must be a string.")
+            item["error"] = error
+        if final_message is not None:
+            if not isinstance(final_message, str):
+                raise TaskStateError("final_message must be a string.")
+            item["final_message"] = final_message
+
+        for name, value in (
+            ("tool_calls", tool_calls),
+            ("tool_calls_succeeded", tool_calls_succeeded),
+            ("tool_calls_failed", tool_calls_failed),
+        ):
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise TaskStateError(f"{name} must be non-negative.")
+                item[name] = value
+
+        data["steps"] = steps
+        data["tool_calls"] = sum(x["tool_calls"] for x in steps)
+        return self.save(
+            TaskState.from_dict(data),
+            expected_revision=(
+                state.revision if expected_revision is None else expected_revision
+            ),
+        )
+
+    def recover_interrupted(self, task_id: str) -> TaskState:
+        """Fail closed: never assume an interrupted tool operation completed."""
+        state = self.load(task_id)
+        data = state.to_dict()
+        changed = False
+
+        for item in data["steps"]:
+            if item["status"] == "running":
+                item["status"] = "failed"
+                item["error"] = (
+                    "Interrupted by process shutdown; completion must be verified."
+                )
+                changed = True
+
+        if data["status"] == "executing":
+            data["status"] = "blocked"
+            data["execution_status"] = "interrupted_recovery_required"
+            changed = True
+
+        if not changed:
+            return state
+
+        data["warnings"].append(
+            "Interrupted execution was not automatically resumed."
+        )
+        return self.save(
+            TaskState.from_dict(data),
+            expected_revision=state.revision,
+        )
+
+    @staticmethod
+    def _write_atomic(path: Path, state: TaskState) -> None:
+        payload = json.dumps(
+            state.to_dict(),
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        ) + "\n"
+
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="\n",
+                dir=str(path.parent),
+                prefix=f".{path.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_name = handle.name
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            os.replace(temp_name, path)
+            temp_name = None
+        except OSError as exc:
+            raise TaskStateError(f"Atomic state write failed: {exc}") from exc
+        finally:
+            if temp_name is not None:
+                try:
+                    os.unlink(temp_name)
+                except OSError:
+                    pass

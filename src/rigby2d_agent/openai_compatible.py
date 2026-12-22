@@ -26,7 +26,7 @@ class OpenAICompatibleClient:
         provider: str,
         api_model_id: str,
         canonical_model_id: str,
-        api_key: str,
+        api_key: str | None,
         base_url: str,
         timeout: float = 120.0,
     ):
@@ -34,13 +34,18 @@ class OpenAICompatibleClient:
             "provider": provider,
             "api_model_id": api_model_id,
             "canonical_model_id": canonical_model_id,
-            "api_key": api_key,
             "base_url": base_url,
         }
 
         for name, value in values.items():
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a non-empty string.")
+
+        if api_key is not None:
+            if not isinstance(api_key, str) or not api_key.strip():
+                raise ValueError(
+                    "api_key must be None or a non-empty string."
+                )
 
         if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
             raise TypeError("timeout must be a number.")
@@ -51,7 +56,7 @@ class OpenAICompatibleClient:
         self.provider = provider.strip()
         self.api_model_id = api_model_id.strip()
         self.canonical_model_id = canonical_model_id.strip()
-        self.api_key = api_key.strip()
+        self.api_key = api_key.strip() if api_key is not None else None
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
 
@@ -142,14 +147,18 @@ class OpenAICompatibleClient:
             allow_nan=False,
         ).encode("utf-8")
 
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        if self.api_key is not None:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
         request = urllib.request.Request(
             url=f"{self.base_url}/chat/completions",
             data=body,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
+            headers=headers,
             method="POST",
         )
 
