@@ -1,9 +1,10 @@
 """Multi-round execution loop for Rigby2D MCP tools."""
 
 import json
+import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from rigby2d_agent.llm_client import (
     LLMMessage,
@@ -60,6 +61,7 @@ class ToolExecutionLoop:
         max_output_tokens: int | None = None,
         allow_project_edits: bool = False,
         allow_destructive_actions: bool = False,
+        event_callback: Callable[..., Any] | None = None,
     ):
         if not callable(getattr(llm_client, "complete", None)):
             raise TypeError("llm_client must implement complete().")
@@ -98,6 +100,9 @@ class ToolExecutionLoop:
         self.max_output_tokens = max_output_tokens
         self.allow_project_edits = allow_project_edits
         self.allow_destructive_actions = allow_destructive_actions
+        if event_callback is not None and not callable(event_callback):
+            raise TypeError("event_callback must be callable.")
+        self.event_callback = event_callback
 
         self.tools = tuple(
             ToolSpec(
@@ -199,6 +204,14 @@ class ToolExecutionLoop:
             tool_calls_failed=failed,
             finish_reason=finish_reason,
         )
+
+    async def _emit_event(self, event: str, tool_call) -> None:
+        if self.event_callback is None:
+            return
+
+        result = self.event_callback(event, tool_call)
+        if inspect.isawaitable(result):
+            await result
 
     async def run(
         self,
@@ -310,6 +323,7 @@ class ToolExecutionLoop:
                     )
 
                 calls += 1
+                await self._emit_event("started", tool_call)
                 fingerprint = self._fingerprint(
                     tool_call.name,
                     tool_call.arguments,
@@ -317,6 +331,7 @@ class ToolExecutionLoop:
 
                 if fingerprint in failed_fingerprints:
                     failed += 1
+                    await self._emit_event("failed", tool_call)
                     messages.append(
                         self._tool_message(
                             tool_call,
@@ -382,10 +397,12 @@ class ToolExecutionLoop:
                         self._tool_message(tool_call, payload)
                     )
                     succeeded += 1
+                    await self._emit_event("succeeded", tool_call)
 
                 except ToolPermissionError as exc:
                     failed_fingerprints.add(fingerprint)
                     failed += 1
+                    await self._emit_event("failed", tool_call)
                     messages.append(
                         self._tool_message(
                             tool_call,
@@ -396,6 +413,7 @@ class ToolExecutionLoop:
                 except ToolValidationError as exc:
                     failed_fingerprints.add(fingerprint)
                     failed += 1
+                    await self._emit_event("failed", tool_call)
 
                     messages.append(
                         self._tool_message(
@@ -410,6 +428,7 @@ class ToolExecutionLoop:
                 except Exception as exc:
                     failed_fingerprints.add(fingerprint)
                     failed += 1
+                    await self._emit_event("failed", tool_call)
 
                     error_type = (
                         "mcp_error"

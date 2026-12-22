@@ -1,0 +1,13 @@
+{
+  "phase": "V2.4.0 RecoveryManager",
+  "created_files": [
+    "src\\rigby2d_agent\\recovery_manager.py",
+    "tests\\test_recovery_manager.py"
+  ],
+  "unchanged_baseline_sha256": {
+    "src\\rigby2d_agent\\task_state.py": "b3a0c1d4b49a5cc5683b4bf25e3920b946be5b87e9868622615f3ef2111fce7c",
+    "src\\rigby2d_agent\\__init__.py": "49bd8a4c4a83724874977fa46ccb790e05fbc097cbdf44269381313b47702aa9"
+  },
+  "package_init_modified": false,
+  "task_state_modified": false
+}

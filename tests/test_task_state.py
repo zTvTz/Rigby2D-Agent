@@ -393,3 +393,395 @@ def test_completion_derives_tool_counters_from_evidence(tmp_path):
     assert step["tool_calls_succeeded"] == 2
     assert step["tool_calls_failed"] == 1
     assert updated.tool_calls == 3
+
+
+def test_recovery_preserves_interrupted_step_data(tmp_path):
+    store, _ = make_store(tmp_path)
+    store.transition_task("task-001", "planning")
+    store.transition_task("task-001", "executing")
+    store.transition_step("task-001", "inspect", "ready")
+    store.transition_step(
+        "task-001",
+        "inspect",
+        "running",
+        error="Original tool error",
+        evidence={"checkpoint": "before_shutdown"},
+        final_message="Partial execution result",
+        tool_calls=2,
+        tool_calls_succeeded=1,
+        tool_calls_failed=1,
+    )
+
+    recovered = store.recover_interrupted("task-001")
+    step = recovered.steps[0]
+
+    assert recovered.status == "blocked"
+    assert step["status"] == "failed"
+    assert "Original tool error" in step["error"]
+    assert "Interrupted by process shutdown" in step["error"]
+    assert step["evidence"] == {"checkpoint": "before_shutdown"}
+    assert step["final_message"] == "Partial execution result"
+    assert step["tool_calls"] == 2
+    assert step["tool_calls_succeeded"] == 1
+    assert step["tool_calls_failed"] == 1
+    assert recovered.tool_calls == 2
+
+
+def test_recovery_is_idempotent(tmp_path):
+    store, _ = make_store(tmp_path)
+    store.transition_task("task-001", "planning")
+    store.transition_task("task-001", "executing")
+    store.transition_step("task-001", "inspect", "ready")
+    store.transition_step("task-001", "inspect", "running")
+
+    first = store.recover_interrupted("task-001")
+    second = store.recover_interrupted("task-001")
+
+    assert second == first
+    assert second.revision == first.revision
+    assert second.warnings.count(
+        "Interrupted execution was not automatically resumed."
+    ) == 1
+
+
+
+# V2.4.1 Replan persistence tests
+
+def make_replan_store(tmp_path):
+    store = TaskStateStore(tmp_path)
+
+    first = {
+        "step_id": "inspect",
+        "objective": "Inspect project",
+        "depends_on": [],
+        "expected_outputs": ["Inspection report"],
+        "verification_criteria": ["Report exists"],
+        "risk_notes": [],
+    }
+    second = {
+        "step_id": "edit",
+        "objective": "Edit project",
+        "depends_on": ["inspect"],
+        "expected_outputs": ["Updated project"],
+        "verification_criteria": ["Changes are present"],
+        "risk_notes": [],
+    }
+
+    plan = {
+        "schema_version": "1.0",
+        "task_goal": "Update project",
+        "rationale": "Inspect before editing.",
+        "steps": [first, second],
+        "replan_rationale": "",
+        "revision": 1,
+    }
+
+    store.create(
+        "replan-001",
+        task_definition={"goal": "Update project"},
+        plan=plan,
+    )
+    store.transition_task("replan-001", "planning")
+    store.transition_task("replan-001", "executing")
+
+    return store, first, second
+
+
+def make_revised_plan(first, second, *, extra=None):
+    steps = [dict(first), dict(second)]
+    if extra is not None:
+        steps.append(dict(extra))
+
+    return {
+        "schema_version": "1.0",
+        "task_goal": "Update project",
+        "rationale": "Revised execution sequence.",
+        "steps": steps,
+        "replan_rationale": "Additional work is required.",
+        "revision": 2,
+    }
+
+
+def complete_inspect_step(store):
+    store.transition_step("replan-001", "inspect", "ready")
+    store.transition_step("replan-001", "inspect", "running")
+    return store.transition_step(
+        "replan-001",
+        "inspect",
+        "completed",
+        evidence={"tool_calls_succeeded": 1},
+        final_message="Inspection completed.",
+        tool_calls=1,
+        tool_calls_succeeded=1,
+    )
+
+
+def test_apply_replan_persists_plan_and_projection_atomically(tmp_path):
+    store, first, second = make_replan_store(tmp_path)
+
+    revised = make_revised_plan(
+        first,
+        second,
+        extra={
+            "step_id": "verify",
+            "objective": "Verify changes",
+            "depends_on": ["edit"],
+            "expected_outputs": ["Verification report"],
+            "verification_criteria": ["Report confirms changes"],
+            "risk_notes": [],
+        },
+    )
+
+    before = store.load("replan-001")
+    result = store.apply_replan(
+        "replan-001",
+        revised,
+        expected_revision=before.revision,
+    )
+    loaded = store.load("replan-001")
+
+    assert result == loaded
+    assert loaded.revision == before.revision + 1
+    assert loaded.replans == before.replans + 1
+    assert loaded.plan == revised
+    assert [item["step_id"] for item in loaded.steps] == [
+        "inspect", "edit", "verify"
+    ]
+    assert all(item["status"] == "pending" for item in loaded.steps)
+
+
+def test_apply_replan_preserves_completed_step_exactly(tmp_path):
+    store, first, second = make_replan_store(tmp_path)
+    completed = complete_inspect_step(store)
+    original_completed = completed.steps[0]
+
+    revised = make_revised_plan(first, second)
+    result = store.apply_replan(
+        "replan-001",
+        revised,
+        expected_revision=completed.revision,
+    )
+
+    assert result.steps[0] == original_completed
+    assert result.steps[0]["status"] == "completed"
+    assert result.steps[0]["evidence"] == {
+        "tool_calls_succeeded": 1
+    }
+    assert result.tool_calls == 1
+
+
+def test_apply_replan_rejects_modification_of_completed_step(tmp_path):
+    store, first, second = make_replan_store(tmp_path)
+    completed = complete_inspect_step(store)
+
+    changed = dict(first)
+    changed["objective"] = "Different inspection"
+
+    revised = make_revised_plan(changed, second)
+
+    with pytest.raises(TaskStateError, match="modify completed step"):
+        store.apply_replan(
+            "replan-001",
+            revised,
+            expected_revision=completed.revision,
+        )
+
+
+def test_apply_replan_rejects_stale_revision(tmp_path):
+    store, first, second = make_replan_store(tmp_path)
+    before = store.load("replan-001")
+
+    store.transition_step("replan-001", "inspect", "ready")
+
+    revised = make_revised_plan(first, second)
+
+    with pytest.raises(TaskStateError, match="Stale state revision"):
+        store.apply_replan(
+            "replan-001",
+            revised,
+            expected_revision=before.revision,
+        )
+
+
+def test_apply_replan_rejects_wrong_plan_revision(tmp_path):
+    store, first, second = make_replan_store(tmp_path)
+    before = store.load("replan-001")
+
+    revised = make_revised_plan(first, second)
+    revised["revision"] = 3
+
+    with pytest.raises(TaskStateError, match="exactly one"):
+        store.apply_replan(
+            "replan-001",
+            revised,
+            expected_revision=before.revision,
+        )
+
+
+def test_apply_replan_rejects_changed_step_with_tool_history(tmp_path):
+    store, first, second = make_replan_store(tmp_path)
+
+    store.transition_step("replan-001", "inspect", "ready")
+    store.transition_step("replan-001", "inspect", "running")
+    failed = store.transition_step(
+        "replan-001",
+        "inspect",
+        "failed",
+        error="Inspection tool failed.",
+        tool_calls=1,
+        tool_calls_failed=1,
+    )
+
+    changed = dict(first)
+    changed["objective"] = "Replace inspection objective"
+    revised = make_revised_plan(changed, second)
+
+    with pytest.raises(TaskStateError, match="recorded tool calls"):
+        store.apply_replan(
+            "replan-001",
+            revised,
+            expected_revision=failed.revision,
+        )
+
+
+def test_apply_replan_rejects_dependency_cycle(tmp_path):
+    store, first, second = make_replan_store(tmp_path)
+    before = store.load("replan-001")
+
+    changed_first = dict(first)
+    changed_second = dict(second)
+    changed_first["depends_on"] = ["edit"]
+
+    revised = make_revised_plan(changed_first, changed_second)
+
+    with pytest.raises(TaskStateError, match="cycle"):
+        store.apply_replan(
+            "replan-001",
+            revised,
+            expected_revision=before.revision,
+        )
+
+
+def test_apply_replan_write_failure_keeps_disk_state_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    store, first, second = make_replan_store(tmp_path)
+    before = store.load("replan-001")
+    revised = make_revised_plan(first, second)
+
+    def fail_write(path, state):
+        raise TaskStateError("Simulated atomic write failure")
+
+    monkeypatch.setattr(store, "_write_atomic", fail_write)
+
+    with pytest.raises(TaskStateError, match="Simulated"):
+        store.apply_replan(
+            "replan-001",
+            revised,
+            expected_revision=before.revision,
+        )
+
+    assert store.load("replan-001") == before
+
+# V2.4.3 interrupted retry authorization tests
+
+def make_interrupted_retry_store(tmp_path):
+    store, _ = make_store(tmp_path)
+    store.transition_task("task-001", "planning")
+    store.transition_task("task-001", "executing")
+    store.transition_step("task-001", "inspect", "ready")
+    store.transition_step("task-001", "inspect", "running")
+    recovered = store.recover_interrupted("task-001")
+    return store, recovered
+
+
+def test_v243_interrupted_retry_authorization_succeeds_and_audits(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    authorized = store.authorize_interrupted_step_retry(
+        "task-001", "inspect",
+        expected_revision=recovered.revision,
+        reviewer_rationale="Reviewed external state; retry is necessary.",
+        acknowledge_possible_duplicate_side_effects=True,
+    )
+    assert authorized.status == "blocked"
+    assert authorized.execution_status == "interrupted_recovery_required"
+    assert authorized.steps[0]["status"] == "ready"
+    assert authorized.revision == recovered.revision + 1
+    assert len(authorized.warnings) == len(recovered.warnings) + 1
+    audit = authorized.warnings[-1]
+    assert audit.startswith("manual_retry_authorization:v1:")
+    payload = json.loads(audit.split(":", 2)[2])
+    assert payload["step_id"] == "inspect"
+    assert payload["source_revision"] == recovered.revision
+    assert payload["reviewer_rationale"] == (
+        "Reviewed external state; retry is necessary."
+    )
+    assert payload["acknowledge_possible_duplicate_side_effects"] is True
+    assert store.load("task-001") == authorized
+
+
+def test_v243_interrupted_retry_requires_explicit_side_effect_acknowledgement(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    with pytest.raises(TaskStateError, match="explicitly acknowledged"):
+        store.authorize_interrupted_step_retry(
+            "task-001", "inspect",
+            expected_revision=recovered.revision,
+            reviewer_rationale="Reviewed.",
+            acknowledge_possible_duplicate_side_effects=False,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_interrupted_retry_requires_nonempty_rationale(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    with pytest.raises(TaskStateError, match="reviewer_rationale"):
+        store.authorize_interrupted_step_retry(
+            "task-001", "inspect",
+            expected_revision=recovered.revision,
+            reviewer_rationale="  ",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_interrupted_retry_rejects_stale_revision(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    with pytest.raises(TaskStateError, match="Stale state revision"):
+        store.authorize_interrupted_step_retry(
+            "task-001", "inspect",
+            expected_revision=recovered.revision - 1,
+            reviewer_rationale="Reviewed.",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_transition_step_cannot_bypass_interrupted_retry_authorization(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    with pytest.raises(TaskStateError, match="explicit retry authorization"):
+        store.transition_step("task-001", "inspect", "ready")
+    assert store.load("task-001") == recovered
+
+
+def test_v243_save_cannot_bypass_interrupted_retry_authorization(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    data = recovered.to_dict()
+    data["steps"][0]["status"] = "ready"
+    forged = TaskState.from_dict(data)
+    with pytest.raises(TaskStateError, match="explicit retry authorization"):
+        store.save(forged, expected_revision=recovered.revision)
+    assert store.load("task-001") == recovered
+
+
+def test_v243_interrupted_retry_rejects_non_recovery_task(tmp_path):
+    store, _ = make_store(tmp_path)
+    state = store.load("task-001")
+    with pytest.raises(TaskStateError, match="interrupted recovery state"):
+        store.authorize_interrupted_step_retry(
+            "task-001", "inspect",
+            expected_revision=state.revision,
+            reviewer_rationale="Reviewed.",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == state

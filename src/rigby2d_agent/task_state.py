@@ -625,6 +625,16 @@ class TaskStateStore:
                         )
                     continue
 
+                if (
+                    old_status == "failed"
+                    and new_status == "ready"
+                    and "Interrupted by process shutdown; completion must be verified."
+                    in (old_item.get("error") or "")
+                ):
+                    raise TaskStateError(
+                        "Interrupted steps require explicit retry authorization."
+                    )
+
                 if new_status not in STEP_TRANSITIONS.get(old_status, set()):
                     raise TaskStateError(
                         f"Invalid step transition: {old_status} -> {new_status}"
@@ -674,6 +684,424 @@ class TaskStateStore:
             self._write_atomic(path, updated)
             return updated
 
+
+    def apply_replan(
+        self,
+        task_id: str,
+        new_plan: Mapping[str, Any],
+        *,
+        expected_revision: int,
+    ) -> TaskState:
+        """Atomically persist a validated replacement plan.
+
+        This is the only supported path for changing an existing plan.
+        Ordinary save() deliberately continues to reject plan mutations.
+        """
+        if (
+            isinstance(expected_revision, bool)
+            or not isinstance(expected_revision, int)
+            or expected_revision < 0
+        ):
+            raise TaskStateError("expected_revision must be a non-negative integer.")
+
+        if not isinstance(new_plan, Mapping):
+            raise TaskStateError("new_plan must be a mapping.")
+
+        plan_copy = _json_copy(dict(new_plan), "new_plan")
+
+        required_plan_fields = {
+            "schema_version",
+            "task_goal",
+            "rationale",
+            "steps",
+            "replan_rationale",
+            "revision",
+        }
+        if set(plan_copy) != required_plan_fields:
+            raise TaskStateError("Invalid replanned plan fields.")
+
+        if plan_copy["schema_version"] != "1.0":
+            raise TaskStateError("Unsupported replanned plan schema.")
+
+        for field in ("task_goal", "rationale", "replan_rationale"):
+            value = plan_copy[field]
+            if not isinstance(value, str) or not value.strip():
+                raise TaskStateError(
+                    f"Replanned plan {field} must be non-empty text."
+                )
+
+        plan_revision = plan_copy["revision"]
+        if (
+            isinstance(plan_revision, bool)
+            or not isinstance(plan_revision, int)
+            or plan_revision < 1
+        ):
+            raise TaskStateError("Invalid replanned plan revision.")
+
+        raw_steps = plan_copy["steps"]
+        if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 64:
+            raise TaskStateError(
+                "Replanned plan must contain between 1 and 64 steps."
+            )
+
+        required_step_fields = {
+            "step_id",
+            "objective",
+            "depends_on",
+            "expected_outputs",
+            "verification_criteria",
+            "risk_notes",
+        }
+
+        seen_ids = set()
+
+        for index, item in enumerate(raw_steps):
+            if not isinstance(item, dict):
+                raise TaskStateError(
+                    f"Replanned step {index} must be a mapping."
+                )
+
+            if set(item) != required_step_fields:
+                raise TaskStateError(
+                    f"Invalid fields in replanned step {index}."
+                )
+
+            step_id = item["step_id"]
+            if (
+                not isinstance(step_id, str)
+                or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", step_id)
+            ):
+                raise TaskStateError(
+                    f"Invalid replanned step_id at index {index}."
+                )
+
+            if step_id in seen_ids:
+                raise TaskStateError(
+                    f"Duplicate replanned step_id: {step_id}"
+                )
+            seen_ids.add(step_id)
+
+            if (
+                not isinstance(item["objective"], str)
+                or not item["objective"].strip()
+            ):
+                raise TaskStateError(
+                    f"Invalid objective for step {step_id}."
+                )
+
+            dependencies = item["depends_on"]
+            if (
+                not isinstance(dependencies, list)
+                or any(
+                    not isinstance(value, str) or not value
+                    for value in dependencies
+                )
+                or len(set(dependencies)) != len(dependencies)
+            ):
+                raise TaskStateError(
+                    f"Invalid dependencies for step {step_id}."
+                )
+
+            for field in (
+                "expected_outputs",
+                "verification_criteria",
+                "risk_notes",
+            ):
+                values = item[field]
+                if (
+                    not isinstance(values, list)
+                    or any(
+                        not isinstance(value, str) or not value.strip()
+                        for value in values
+                    )
+                ):
+                    raise TaskStateError(
+                        f"Invalid {field} for step {step_id}."
+                    )
+
+            if not item["expected_outputs"]:
+                raise TaskStateError(
+                    f"Step {step_id} requires expected_outputs."
+                )
+            if not item["verification_criteria"]:
+                raise TaskStateError(
+                    f"Step {step_id} requires verification_criteria."
+                )
+
+        path = self._path(task_id)
+
+        with _lock_for(path):
+            current = self.load(task_id)
+
+            if current.revision != expected_revision:
+                raise TaskStateError(
+                    "Stale state revision: expected "
+                    f"{expected_revision}, current {current.revision}."
+                )
+
+            if current.status != "executing":
+                raise TaskStateError(
+                    "Replan is permitted only while task status is executing."
+                )
+
+            if not isinstance(current.plan, dict):
+                raise TaskStateError(
+                    "Cannot replan a task without an existing plan."
+                )
+
+            old_plan_revision = current.plan.get("revision")
+            if (
+                isinstance(old_plan_revision, bool)
+                or not isinstance(old_plan_revision, int)
+                or old_plan_revision < 1
+            ):
+                raise TaskStateError("Existing plan revision is invalid.")
+
+            if plan_revision != old_plan_revision + 1:
+                raise TaskStateError(
+                    "Replanned plan revision must increase by exactly one."
+                )
+
+            definition = current.task_definition
+            if not isinstance(definition, dict):
+                raise TaskStateError(
+                    "Task definition is required for Replan."
+                )
+
+            original_goal = definition.get("goal")
+            if (
+                not isinstance(original_goal, str)
+                or plan_copy["task_goal"] != original_goal
+            ):
+                raise TaskStateError(
+                    "Replanned plan goal does not match the original task goal."
+                )
+
+            old_plan_steps = current.plan.get("steps")
+            if not isinstance(old_plan_steps, list):
+                raise TaskStateError("Existing plan steps are invalid.")
+
+            old_plan_by_id = {
+                item["step_id"]: item for item in old_plan_steps
+            }
+            old_state_by_id = {
+                item["step_id"]: item for item in current.steps
+            }
+            new_plan_by_id = {
+                item["step_id"]: item for item in raw_steps
+            }
+
+            completed_ids = [
+                item["step_id"]
+                for item in current.steps
+                if item["status"] == "completed"
+            ]
+
+            new_positions = {
+                item["step_id"]: index
+                for index, item in enumerate(raw_steps)
+            }
+
+            # Completed steps must remain present and retain their
+            # original relative ordering and complete plan definition.
+            completed_positions = []
+            for step_id in completed_ids:
+                if step_id not in new_plan_by_id:
+                    raise TaskStateError(
+                        f"Replan cannot remove completed step: {step_id}"
+                    )
+
+                if old_plan_by_id.get(step_id) != new_plan_by_id[step_id]:
+                    raise TaskStateError(
+                        f"Replan cannot modify completed step: {step_id}"
+                    )
+
+                completed_positions.append(new_positions[step_id])
+
+            if completed_positions != sorted(completed_positions):
+                raise TaskStateError(
+                    "Replan cannot reorder completed steps."
+                )
+
+            # Do not discard or misattribute historical tool calls.
+            for step_id, old_state in old_state_by_id.items():
+                if old_state["status"] == "completed":
+                    continue
+
+                old_definition = old_plan_by_id.get(step_id)
+                new_definition = new_plan_by_id.get(step_id)
+
+                if (
+                    old_state["tool_calls"] > 0
+                    and old_definition != new_definition
+                ):
+                    raise TaskStateError(
+                        "Replan cannot remove or modify a step with "
+                        f"recorded tool calls: {step_id}"
+                    )
+
+            new_steps = []
+
+            for item in raw_steps:
+                step_id = item["step_id"]
+                old_state = old_state_by_id.get(step_id)
+
+                if old_state is not None and old_state["status"] == "completed":
+                    # Preserve every field, including evidence and counters.
+                    new_steps.append(_json_copy(old_state, "completed step"))
+                    continue
+
+                if (
+                    old_state is not None
+                    and old_plan_by_id.get(step_id) == item
+                ):
+                    # Same unfinished step: retain historical counters,
+                    # but never carry running/ready/failed state forward.
+                    new_steps.append({
+                        "step_id": step_id,
+                        "objective": item["objective"],
+                        "depends_on": list(item["depends_on"]),
+                        "status": "pending",
+                        "tool_calls": old_state["tool_calls"],
+                        "tool_calls_succeeded": old_state["tool_calls_succeeded"],
+                        "tool_calls_failed": old_state["tool_calls_failed"],
+                        "final_message": "",
+                        "evidence": None,
+                        "error": None,
+                    })
+                else:
+                    new_steps.append({
+                        "step_id": step_id,
+                        "objective": item["objective"],
+                        "depends_on": list(item["depends_on"]),
+                        "status": "pending",
+                        "tool_calls": 0,
+                        "tool_calls_succeeded": 0,
+                        "tool_calls_failed": 0,
+                        "final_message": "",
+                        "evidence": None,
+                        "error": None,
+                    })
+
+            total_tool_calls = sum(
+                item["tool_calls"] for item in new_steps
+            )
+
+            state_data = current.to_dict()
+            state_data.update({
+                "revision": current.revision + 1,
+                "plan": plan_copy,
+                "steps": new_steps,
+                "replans": current.replans + 1,
+                "tool_calls": total_tool_calls,
+                "warnings": list(current.warnings) + [
+                    "Plan revised: " + plan_copy["replan_rationale"]
+                ],
+                "updated_at": _now(),
+            })
+
+            # from_dict validates plan projection, dependency integrity,
+            # DAG structure, counters and completed-step evidence.
+            candidate = TaskState.from_dict(state_data)
+
+            # One atomic replacement: plan and step projection cannot
+            # be persisted independently.
+            self._write_atomic(path, candidate)
+
+            return candidate
+
+    def record_step_progress(
+        self,
+        task_id: str,
+        step_id: str,
+        event: str,
+        *,
+        expected_revision: int,
+    ) -> TaskState:
+        """Atomically persist one tool-call lifecycle event.
+
+        Events:
+        - started: increments total calls before the external operation.
+        - succeeded: resolves one outstanding call as successful.
+        - failed: resolves one outstanding call as failed.
+
+        This dedicated API is intentionally separate from save(), whose
+        same-status mutation restrictions remain unchanged.
+        """
+        if (
+            isinstance(expected_revision, bool)
+            or not isinstance(expected_revision, int)
+            or expected_revision < 0
+        ):
+            raise TaskStateError(
+                "expected_revision must be a non-negative integer."
+            )
+
+        if event not in {"started", "succeeded", "failed"}:
+            raise TaskStateError("Invalid tool progress event.")
+
+        path = self._path(task_id)
+
+        with _lock_for(path):
+            current = self.load(task_id)
+
+            if current.revision != expected_revision:
+                raise TaskStateError(
+                    f"Stale state revision: expected {expected_revision}, "
+                    f"current {current.revision}."
+                )
+
+            if current.status != "executing":
+                raise TaskStateError(
+                    "Tool progress can only be recorded while task is executing."
+                )
+
+            data = current.to_dict()
+            item = next(
+                (
+                    step for step in data["steps"]
+                    if step["step_id"] == step_id
+                ),
+                None,
+            )
+
+            if item is None:
+                raise TaskStateError(f"Unknown step: {step_id}")
+
+            if item["status"] != "running":
+                raise TaskStateError(
+                    "Tool progress requires a running step."
+                )
+
+            if event == "started":
+                item["tool_calls"] += 1
+            else:
+                outstanding = (
+                    item["tool_calls"]
+                    - item["tool_calls_succeeded"]
+                    - item["tool_calls_failed"]
+                )
+
+                if outstanding < 1:
+                    raise TaskStateError(
+                        "No outstanding tool call is available to resolve."
+                    )
+
+                if event == "succeeded":
+                    item["tool_calls_succeeded"] += 1
+                else:
+                    item["tool_calls_failed"] += 1
+
+            data["tool_calls"] = sum(
+                step["tool_calls"] for step in data["steps"]
+            )
+            data["revision"] = current.revision + 1
+            data["updated_at"] = _now()
+
+            candidate = TaskState.from_dict(data)
+            self._write_atomic(path, candidate)
+            return candidate
+
     def transition_task(
         self,
         task_id: str,
@@ -699,6 +1127,110 @@ class TaskStateStore:
                 state.revision if expected_revision is None else expected_revision
             ),
         )
+
+    def authorize_interrupted_step_retry(
+        self,
+        task_id: str,
+        step_id: str,
+        *,
+        expected_revision: int,
+        reviewer_rationale: str,
+        acknowledge_possible_duplicate_side_effects: bool,
+    ) -> TaskState:
+        """Authorize one interrupted step for a deliberate manual retry."""
+        if not isinstance(step_id, str) or not step_id:
+            raise TaskStateError("step_id must be a non-empty string.")
+        if (
+            isinstance(expected_revision, bool)
+            or not isinstance(expected_revision, int)
+            or expected_revision < 0
+        ):
+            raise TaskStateError("expected_revision must be non-negative.")
+        if not isinstance(reviewer_rationale, str) or not reviewer_rationale.strip():
+            raise TaskStateError("A non-empty reviewer_rationale is required.")
+        if acknowledge_possible_duplicate_side_effects is not True:
+            raise TaskStateError(
+                "Possible duplicate side effects must be explicitly acknowledged."
+            )
+
+        path = self._path(task_id)
+        with _lock_for(path):
+            if not path.is_file():
+                raise TaskStateError("Cannot authorize a missing task.")
+            current = self.load(task_id)
+
+            if current.revision != expected_revision:
+                raise TaskStateError(
+                    f"Stale state revision: expected {expected_revision}, "
+                    f"current {current.revision}."
+                )
+            if (
+                current.status != "blocked"
+                or current.execution_status != "interrupted_recovery_required"
+            ):
+                raise TaskStateError("Task is not in interrupted recovery state.")
+
+            current_steps = {
+                item["step_id"]: item for item in current.steps
+            }
+            if step_id not in current_steps:
+                raise TaskStateError(f"Unknown step_id: {step_id}")
+
+            step = current_steps[step_id]
+            if step["status"] != "failed":
+                raise TaskStateError(
+                    "Only failed interrupted steps can be authorized."
+                )
+
+            marker = (
+                "Interrupted by process shutdown; completion must be verified."
+            )
+            if marker not in (step.get("error") or ""):
+                raise TaskStateError(
+                    "Step does not contain the interrupted-execution marker."
+                )
+
+            completed_ids = {
+                item["step_id"]
+                for item in current.steps
+                if item["status"] == "completed"
+            }
+            missing = set(step["depends_on"]) - completed_ids
+            if missing:
+                raise TaskStateError(
+                    f"Step dependencies are incomplete: {sorted(missing)}"
+                )
+
+            audit_payload = {
+                "step_id": step_id,
+                "source_revision": current.revision,
+                "reviewer_rationale": reviewer_rationale.strip(),
+                "acknowledge_possible_duplicate_side_effects": True,
+            }
+            audit_record = (
+                "manual_retry_authorization:v1:"
+                + json.dumps(
+                    audit_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+
+            data = current.to_dict()
+            for item in data["steps"]:
+                if item["step_id"] == step_id:
+                    item["status"] = "ready"
+                    break
+
+            data["warnings"].append(audit_record)
+            data["revision"] = current.revision + 1
+            data["updated_at"] = _now()
+
+            updated = TaskState.from_dict(data)
+            self._write_atomic(path, updated)
+            return updated
+
 
     def transition_step(
         self,
@@ -863,17 +1395,30 @@ class TaskStateStore:
         )
 
     def recover_interrupted(self, task_id: str) -> TaskState:
-        """Fail closed: never assume an interrupted tool operation completed."""
+        """Fail closed while preserving all evidence from interrupted steps."""
         state = self.load(task_id)
         data = state.to_dict()
         changed = False
 
+        interruption_message = (
+            "Interrupted by process shutdown; completion must be verified."
+        )
+
         for item in data["steps"]:
             if item["status"] == "running":
                 item["status"] = "failed"
-                item["error"] = (
-                    "Interrupted by process shutdown; completion must be verified."
-                )
+
+                previous_error = item["error"]
+                if previous_error:
+                    if interruption_message not in previous_error:
+                        item["error"] = (
+                            previous_error.rstrip()
+                            + "\n"
+                            + interruption_message
+                        )
+                else:
+                    item["error"] = interruption_message
+
                 changed = True
 
         if data["status"] == "executing":
@@ -884,9 +1429,12 @@ class TaskStateStore:
         if not changed:
             return state
 
-        data["warnings"].append(
+        warning = (
             "Interrupted execution was not automatically resumed."
         )
+        if warning not in data["warnings"]:
+            data["warnings"].append(warning)
+
         return self.save(
             TaskState.from_dict(data),
             expected_revision=state.revision,

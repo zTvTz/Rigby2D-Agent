@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping
 from .task_understanding import TaskDefinition
 from .dynamic_planner import ExecutionPlan
 from .tool_execution_loop import ToolExecutionLoop
+from .task_state import TaskStateStore
 
 
 class ExecutionControllerError(RuntimeError):
@@ -82,6 +83,7 @@ class ExecutionController:
         temperature: float | None = 0.1,
         max_output_tokens: int | None = 1800,
         execution_loop_factory: Callable[..., Any] | None = None,
+        task_state_store: TaskStateStore | None = None,
     ):
         if not callable(getattr(llm_client, "complete", None)):
             raise ExecutionControllerError("llm_client.complete is required.")
@@ -138,6 +140,21 @@ class ExecutionController:
         self.max_output_tokens = max_output_tokens
         self.execution_loop_factory = execution_loop_factory or ToolExecutionLoop
 
+        if task_state_store is not None:
+            for method_name in (
+                "create",
+                "transition_task",
+                "transition_step",
+                "record_step_progress",
+                "apply_replan",
+            ):
+                if not callable(getattr(task_state_store, method_name, None)):
+                    raise ExecutionControllerError(
+                        f"task_state_store.{method_name} is required."
+                    )
+
+        self.task_state_store = task_state_store
+
     @staticmethod
     def _task_dict(task: TaskDefinition) -> dict[str, Any]:
         value = task.to_dict()
@@ -175,18 +192,24 @@ class ExecutionController:
             "Verification criteria: " + "; ".join(step.verification_criteria),
         ))
 
-    def _make_loop(self, retrieval):
-        return self.execution_loop_factory(
-            llm_client=self.llm_client,
-            mcp_runtime=self.mcp_runtime,
-            retrieval=retrieval,
-            max_rounds=self.max_rounds_per_step,
-            max_tool_calls=self.max_tool_calls_per_step,
-            temperature=self.temperature,
-            max_output_tokens=self.max_output_tokens,
-            allow_project_edits=self.allow_project_edits,
-            allow_destructive_actions=self.allow_destructive_actions,
-        )
+    def _make_loop(self, retrieval, event_callback=None):
+        options = {
+            "llm_client": self.llm_client,
+            "mcp_runtime": self.mcp_runtime,
+            "retrieval": retrieval,
+            "max_rounds": self.max_rounds_per_step,
+            "max_tool_calls": self.max_tool_calls_per_step,
+            "temperature": self.temperature,
+            "max_output_tokens": self.max_output_tokens,
+            "allow_project_edits": self.allow_project_edits,
+            "allow_destructive_actions": self.allow_destructive_actions,
+        }
+
+        # Do not alter legacy factory calls when persistence is disabled.
+        if event_callback is not None:
+            options["event_callback"] = event_callback
+
+        return self.execution_loop_factory(**options)
 
     @staticmethod
     def _step_prompt(task, plan, step, completed_reports):
@@ -239,6 +262,7 @@ class ExecutionController:
         *,
         project_path: str | None = None,
         animation_name: str | None = None,
+        task_id: str | None = None,
     ) -> ExecutionReport:
         errors: list[str] = []
         warnings: list[str] = []
@@ -246,6 +270,33 @@ class ExecutionController:
         verification = None
         total_tool_calls = 0
         replans = 0
+        state_revision = None
+        persisted = False
+
+        def make_report(*args, **kwargs):
+            nonlocal state_revision
+
+            report = self._report(*args, **kwargs)
+
+            if not persisted:
+                return report
+
+            target = {
+                "needs_review": "needs_review",
+                "blocked": "blocked",
+                "failed": "failed",
+            }.get(report.status)
+
+            if target is not None:
+                current = self.task_state_store.transition_task(
+                    task_id,
+                    target,
+                    execution_status=report.execution_status,
+                    expected_revision=state_revision,
+                )
+                state_revision = current.revision
+
+            return report
 
         try:
             if isinstance(task, TaskDefinition):
@@ -269,11 +320,20 @@ class ExecutionController:
             self._task_dict(definition)
 
             if definition.clarification_required:
-                return self._report(
+                return make_report(
                     "clarification_required", "not_started", definition, None,
                     reports, None, 0, 0, errors, warnings,
                     definition.clarification_questions,
                 )
+
+            if self.task_state_store is not None:
+                if (
+                    not isinstance(task_id, str)
+                    or not task_id.strip()
+                ):
+                    raise ExecutionControllerError(
+                        "task_id is required when TaskStateStore is enabled."
+                    )
 
             plan = await self.dynamic_planner.plan(definition)
             if not isinstance(plan, ExecutionPlan):
@@ -283,6 +343,31 @@ class ExecutionController:
             if plan.task_goal != definition.goal:
                 raise ExecutionControllerError("Initial plan goal does not match task.")
             self._plan_dict(plan)
+
+            if self.task_state_store is not None:
+                state = self.task_state_store.create(
+                    task_id,
+                    task_definition=self._task_dict(definition),
+                    plan=self._plan_dict(plan),
+                )
+                state_revision = state.revision
+
+                state = self.task_state_store.transition_task(
+                    task_id,
+                    "planning",
+                    execution_status="planning",
+                    expected_revision=state_revision,
+                )
+                state_revision = state.revision
+
+                state = self.task_state_store.transition_task(
+                    task_id,
+                    "executing",
+                    execution_status="executing",
+                    expected_revision=state_revision,
+                )
+                state_revision = state.revision
+                persisted = True
 
             completed: set[str] = set()
             failed_signatures: set[tuple[str, str]] = set()
@@ -297,7 +382,7 @@ class ExecutionController:
                     break
                 if executed_steps >= self.max_steps:
                     errors.append("Maximum total step execution limit reached.")
-                    return self._report(
+                    return make_report(
                         "blocked", "limit_reached", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
@@ -311,7 +396,7 @@ class ExecutionController:
                     errors.append(
                         "No executable step is ready; dependency graph is blocked."
                     )
-                    return self._report(
+                    return make_report(
                         "blocked", "blocked", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
@@ -323,7 +408,7 @@ class ExecutionController:
                     errors.append(
                         f"Refusing to repeat previously failed step: {step.step_id}"
                     )
-                    return self._report(
+                    return make_report(
                         "blocked", "blocked", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
@@ -342,6 +427,23 @@ class ExecutionController:
                 }
 
                 try:
+                    if persisted:
+                        state = self.task_state_store.transition_step(
+                            task_id,
+                            step.step_id,
+                            "ready",
+                            expected_revision=state_revision,
+                        )
+                        state_revision = state.revision
+
+                        state = self.task_state_store.transition_step(
+                            task_id,
+                            step.step_id,
+                            "running",
+                            expected_revision=state_revision,
+                        )
+                        state_revision = state.revision
+
                     available_tools = self.mcp_runtime.list_tools()
                     retrieval_query = self._retrieval_query(definition, step)
                     retrieval = self.tool_retriever.retrieve(
@@ -355,7 +457,23 @@ class ExecutionController:
                             "Tool retrieval returned no usable tools."
                         )
 
-                    loop = self._make_loop(retrieval)
+                    event_callback = None
+
+                    if persisted:
+                        async def event_callback(event, tool_call):
+                            nonlocal state_revision
+                            state = self.task_state_store.record_step_progress(
+                                task_id,
+                                step.step_id,
+                                event,
+                                expected_revision=state_revision,
+                            )
+                            state_revision = state.revision
+
+                    loop = self._make_loop(
+                        retrieval,
+                        event_callback=event_callback,
+                    )
                     completed_context = [
                         {
                             "step_id": item["step_id"],
@@ -390,10 +508,41 @@ class ExecutionController:
                         and bool(result.final_message)
                     )
                     if step_ok:
+                        if persisted:
+                            state = self.task_state_store.transition_step(
+                                task_id,
+                                step.step_id,
+                                "completed",
+                                evidence={
+                                    "tool_calls": result.tool_calls,
+                                    "tool_calls_succeeded": result.tool_calls_succeeded,
+                                    "tool_calls_failed": result.tool_calls_failed,
+                                },
+                                final_message=result.final_message,
+                                tool_calls=result.tool_calls,
+                                tool_calls_succeeded=result.tool_calls_succeeded,
+                                tool_calls_failed=result.tool_calls_failed,
+                                expected_revision=state_revision,
+                            )
+                            state_revision = state.revision
+
                         step_record["status"] = "completed"
                         completed.add(step.step_id)
                         reports.append(step_record)
                         continue
+
+                    if persisted:
+                        state = self.task_state_store.transition_step(
+                            task_id,
+                            step.step_id,
+                            "failed",
+                            error=(
+                                "Step did not produce sufficient successful "
+                                "tool execution evidence."
+                            ),
+                            expected_revision=state_revision,
+                        )
+                        state_revision = state.revision
 
                     step_record["status"] = "failed"
                     reports.append(step_record)
@@ -404,18 +553,49 @@ class ExecutionController:
                     )
 
                 except NoToolsRetrievedError as exc:
+                    if persisted:
+                        state = self.task_state_store.transition_step(
+                            task_id,
+                            step.step_id,
+                            "failed",
+                            error=f"{type(exc).__name__}: {exc}",
+                            expected_revision=state_revision,
+                        )
+                        state_revision = state.revision
+
                     step_record["status"] = "failed"
                     step_record["error"] = f"{type(exc).__name__}: {exc}"
                     reports.append(step_record)
                     errors.append(
                         f"Step {step.step_id}: {type(exc).__name__}: {exc}"
                     )
-                    return self._report(
+                    return make_report(
                         "blocked", "step_failed", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
                     )
                 except Exception as exc:
+                    if persisted:
+                        try:
+                            latest = self.task_state_store.load(task_id)
+                            current_step = next(
+                                item for item in latest.steps
+                                if item["step_id"] == step.step_id
+                            )
+                            if current_step["status"] in {"ready", "running"}:
+                                state = self.task_state_store.transition_step(
+                                    task_id,
+                                    step.step_id,
+                                    "failed",
+                                    error=f"{type(exc).__name__}: {exc}",
+                                    expected_revision=latest.revision,
+                                )
+                                state_revision = state.revision
+                        except Exception:
+                            # Preserve the original exception. A still-running
+                            # state is safer than fabricating a completed result.
+                            pass
+
                     step_record["status"] = "failed"
                     step_record["error"] = f"{type(exc).__name__}: {exc}"
                     reports.append(step_record)
@@ -425,7 +605,7 @@ class ExecutionController:
                     )
 
                 if replans >= self.max_replans:
-                    return self._report(
+                    return make_report(
                         "blocked", "step_failed", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
@@ -458,7 +638,7 @@ class ExecutionController:
                     errors.append(
                         f"Replanning failed: {type(exc).__name__}: {exc}"
                     )
-                    return self._report(
+                    return make_report(
                         "blocked", "replanning_failed", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
@@ -466,21 +646,21 @@ class ExecutionController:
 
                 if not isinstance(new_plan, ExecutionPlan):
                     errors.append("Replanner returned an invalid plan object.")
-                    return self._report(
+                    return make_report(
                         "blocked", "replanning_failed", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
                     )
                 if new_plan.task_goal != definition.goal:
                     errors.append("Replanned goal differs from the original task.")
-                    return self._report(
+                    return make_report(
                         "blocked", "replanning_rejected", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
                     )
                 if new_plan.revision != plan.revision + 1:
                     errors.append("Replanned revision is not sequential.")
-                    return self._report(
+                    return make_report(
                         "blocked", "replanning_rejected", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
@@ -489,12 +669,33 @@ class ExecutionController:
                     errors.append(
                         "Replan attempted to remove or alter a completed step."
                     )
-                    return self._report(
+                    return make_report(
                         "blocked", "replanning_rejected", definition, plan,
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
                     )
                 self._plan_dict(new_plan)
+
+                if persisted:
+                    try:
+                        state = self.task_state_store.apply_replan(
+                            task_id,
+                            self._plan_dict(new_plan),
+                            expected_revision=state_revision,
+                        )
+                        state_revision = state.revision
+                    except Exception as exc:
+                        errors.append(
+                            "Replan persistence failed; in-memory plan was not "
+                            f"changed: {type(exc).__name__}: {exc}"
+                        )
+                        return make_report(
+                            "blocked", "replanning_persistence_failed",
+                            definition, plan, reports, verification,
+                            replans, total_tool_calls, errors, warnings,
+                        )
+
+                # Memory is updated only after durable persistence succeeds.
                 plan = new_plan
                 replans += 1
 
@@ -517,7 +718,7 @@ class ExecutionController:
                 "Task-level acceptance remains unverified: the current "
                 "TaskVerifier does not enforce TaskDefinition.acceptance_criteria."
             )
-            return self._report(
+            return make_report(
                 "needs_review", "execution_completed", definition, plan,
                 reports, verification, replans, total_tool_calls,
                 errors, warnings,
@@ -525,7 +726,7 @@ class ExecutionController:
 
         except Exception as exc:
             errors.append(f"{type(exc).__name__}: {exc}")
-            return self._report(
+            return make_report(
                 "failed", "not_completed", None, None,
                 reports, verification, replans, total_tool_calls,
                 errors, warnings,
