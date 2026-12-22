@@ -269,6 +269,10 @@ def test_save_cannot_bypass_step_transition_rules(tmp_path):
     data["steps"][0]["status"] = "completed"
     data["steps"][0]["evidence"] = {"tool_calls_succeeded": 1}
     data["steps"][0]["final_message"] = "Done"
+    data["steps"][0]["tool_calls"] = 1
+    data["steps"][0]["tool_calls_succeeded"] = 1
+    data["tool_calls"] = 1
+
     with pytest.raises(TaskStateError, match="Invalid step transition"):
         store.save(TaskState.from_dict(data))
 
@@ -279,3 +283,113 @@ def test_task_cannot_enter_review_with_incomplete_steps(tmp_path):
     store.transition_task("task-001", "executing")
     with pytest.raises(TaskStateError, match="incomplete steps"):
         store.transition_task("task-001", "needs_review")
+
+
+# V2.3.1-V2.3.4 regression tests
+
+def test_state_rejects_dependency_cycles(tmp_path):
+    store, state = make_store(tmp_path)
+    data = state.to_dict()
+
+    data["steps"][0]["depends_on"] = ["edit"]
+    data["plan"]["steps"][0]["depends_on"] = ["edit"]
+
+    with pytest.raises(TaskStateError, match="cycle"):
+        TaskState.from_dict(data)
+
+
+def test_state_rejects_plan_state_mismatch(tmp_path):
+    store, state = make_store(tmp_path)
+    data = state.to_dict()
+    data["plan"]["steps"][0]["objective"] = "Different objective"
+
+    with pytest.raises(TaskStateError, match="inconsistent"):
+        TaskState.from_dict(data)
+
+
+def test_step_counters_cannot_exceed_total(tmp_path):
+    store, state = make_store(tmp_path)
+    data = state.to_dict()
+
+    data["steps"][0]["tool_calls"] = 1
+    data["steps"][0]["tool_calls_succeeded"] = 1
+    data["steps"][0]["tool_calls_failed"] = 1
+    data["tool_calls"] = 1
+
+    with pytest.raises(TaskStateError, match="exceed total"):
+        TaskState.from_dict(data)
+
+
+def test_task_tool_call_total_must_match_step_totals(tmp_path):
+    store, state = make_store(tmp_path)
+    data = state.to_dict()
+
+    data["steps"][0]["tool_calls"] = 1
+
+    with pytest.raises(TaskStateError, match="sum of step"):
+        TaskState.from_dict(data)
+
+
+def test_save_rejects_task_definition_and_plan_mutation(tmp_path):
+    store, state = make_store(tmp_path)
+
+    data = state.to_dict()
+    data["task_definition"]["goal"] = "Tampered goal"
+
+    with pytest.raises(TaskStateError, match="immutable"):
+        store.save(TaskState.from_dict(data))
+
+    data = state.to_dict()
+    data["plan"]["rationale"] = "Tampered rationale"
+
+    with pytest.raises(TaskStateError, match="immutable"):
+        store.save(TaskState.from_dict(data))
+
+
+def test_save_rejects_step_mutation_without_transition(tmp_path):
+    store, state = make_store(tmp_path)
+    data = state.to_dict()
+    data["steps"][0]["final_message"] = "Unexpected modification"
+
+    with pytest.raises(TaskStateError, match="without a status transition"):
+        store.save(TaskState.from_dict(data))
+
+
+def test_save_requires_append_only_errors_and_warnings(tmp_path):
+    store, state = make_store(tmp_path)
+
+    data = state.to_dict()
+    data["warnings"].append("New warning")
+    updated = store.save(TaskState.from_dict(data))
+
+    data = updated.to_dict()
+    data["warnings"] = []
+
+    with pytest.raises(TaskStateError, match="append-only"):
+        store.save(TaskState.from_dict(data))
+
+
+def test_completion_derives_tool_counters_from_evidence(tmp_path):
+    store, state = make_store(tmp_path)
+
+    store.transition_step("task-001", "inspect", "ready")
+    store.transition_step("task-001", "inspect", "running")
+
+    updated = store.transition_step(
+        "task-001",
+        "inspect",
+        "completed",
+        evidence={
+            "tool_calls": 3,
+            "tool_calls_succeeded": 2,
+            "tool_calls_failed": 1,
+        },
+        final_message="Inspection completed.",
+    )
+
+    step = updated.steps[0]
+
+    assert step["tool_calls"] == 3
+    assert step["tool_calls_succeeded"] == 2
+    assert step["tool_calls_failed"] == 1
+    assert updated.tool_calls == 3

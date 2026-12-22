@@ -67,6 +67,164 @@ def _json_copy(value: Any, name: str) -> Any:
         raise TaskStateError(f"{name} must be JSON serializable: {exc}") from exc
 
 
+def _validate_state_integrity(plan, steps, tool_calls):
+    """Validate plan consistency, DAG structure, and call counters."""
+
+    state_projection = [
+        (
+            item["step_id"],
+            item["objective"],
+            tuple(item["depends_on"]),
+        )
+        for item in steps
+    ]
+
+    if plan is None:
+        plan_steps = []
+    else:
+        plan_steps = plan.get("steps", [])
+        if not isinstance(plan_steps, list):
+            raise TaskStateError("plan.steps must be a list.")
+
+    plan_projection = []
+
+    for item in plan_steps:
+        if not isinstance(item, dict):
+            raise TaskStateError("Every plan step must be a mapping.")
+
+        dependencies = item.get("depends_on", [])
+
+        if (
+            not isinstance(dependencies, list)
+            or any(not isinstance(value, str) or not value for value in dependencies)
+        ):
+            raise TaskStateError("Invalid plan step dependencies.")
+
+        objective = item.get("objective", "")
+        step_id = item.get("step_id")
+
+        if not isinstance(step_id, str) or not isinstance(objective, str):
+            raise TaskStateError("Invalid plan step identity.")
+
+        plan_projection.append(
+            (step_id, objective, tuple(dependencies))
+        )
+
+    if plan_projection != state_projection:
+        raise TaskStateError(
+            "Plan steps and task state steps are inconsistent."
+        )
+
+    ids = {item["step_id"] for item in steps}
+
+    remaining = {
+        item["step_id"]: set(item["depends_on"])
+        for item in steps
+    }
+
+    completed_ids = set()
+
+    for step_id, dependencies in remaining.items():
+        if step_id in dependencies:
+            raise TaskStateError("A step cannot depend on itself.")
+
+        unknown = dependencies - ids
+        if unknown:
+            raise TaskStateError(
+                f"Unknown dependencies for {step_id}: {sorted(unknown)}"
+            )
+
+    while True:
+        ready = [
+            step_id
+            for step_id, dependencies in remaining.items()
+            if step_id not in completed_ids
+            and dependencies.issubset(completed_ids)
+        ]
+
+        if not ready:
+            break
+
+        completed_ids.update(ready)
+
+    if len(completed_ids) != len(steps):
+        cyclic = sorted(ids - completed_ids)
+        raise TaskStateError(
+            f"Dependency cycle detected: {cyclic}"
+        )
+
+    calculated_total = 0
+
+    for item in steps:
+        total = item["tool_calls"]
+        succeeded = item["tool_calls_succeeded"]
+        failed = item["tool_calls_failed"]
+
+        if succeeded + failed > total:
+            raise TaskStateError(
+                f"Step {item['step_id']} counters exceed total tool calls."
+            )
+
+        calculated_total += total
+
+        if item["status"] == "completed":
+            evidence = item["evidence"]
+
+            if not isinstance(evidence, dict):
+                raise TaskStateError(
+                    "Completed step requires evidence mapping."
+                )
+
+            evidence_success = evidence.get("tool_calls_succeeded")
+
+            if (
+                isinstance(evidence_success, bool)
+                or not isinstance(evidence_success, int)
+                or evidence_success < 1
+            ):
+                raise TaskStateError(
+                    "Completed step requires successful tool evidence."
+                )
+
+            if evidence_success != succeeded:
+                raise TaskStateError(
+                    "Completed step evidence and success counter disagree."
+                )
+
+            evidence_failed = evidence.get("tool_calls_failed")
+            if evidence_failed is not None:
+                if (
+                    isinstance(evidence_failed, bool)
+                    or not isinstance(evidence_failed, int)
+                    or evidence_failed < 0
+                    or evidence_failed != failed
+                ):
+                    raise TaskStateError(
+                        "Completed step evidence and failure counter disagree."
+                    )
+
+            evidence_total = evidence.get("tool_calls")
+            if evidence_total is not None:
+                if (
+                    isinstance(evidence_total, bool)
+                    or not isinstance(evidence_total, int)
+                    or evidence_total < 0
+                    or evidence_total != total
+                ):
+                    raise TaskStateError(
+                        "Completed step evidence and total counter disagree."
+                    )
+
+            if not item["final_message"].strip():
+                raise TaskStateError(
+                    "Completed step requires a final message."
+                )
+
+    if calculated_total != tool_calls:
+        raise TaskStateError(
+            "Task tool_calls must equal the sum of step tool_calls."
+        )
+
 def _unique_pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -239,6 +397,7 @@ class TaskState:
             except ValueError as exc:
                 raise TaskStateError(f"Invalid timestamp: {name}") from exc
 
+        _validate_state_integrity(data['plan'], steps, data['tool_calls'])
         return cls(
             schema_version=SCHEMA_VERSION,
             task_id=task_id,
@@ -364,89 +523,126 @@ class TaskStateStore:
     ) -> TaskState:
         if not isinstance(state, TaskState):
             raise TaskStateError("state must be TaskState.")
+
         validated = TaskState.from_dict(state.to_dict())
         path = self._path(validated.task_id)
 
         with _lock_for(path):
             if not path.is_file():
                 raise TaskStateError("Cannot update a missing task.")
+
             current = self.load(validated.task_id)
+
+            immutable_fields = (
+                "schema_version",
+                "task_id",
+                "created_at",
+                "task_definition",
+                "plan",
+                "replans",
+            )
+
+            for name in immutable_fields:
+                if getattr(validated, name) != getattr(current, name):
+                    raise TaskStateError(
+                        f"{name} is immutable in the current state API."
+                    )
+
+            if validated.status == current.status:
+                if validated.execution_status != current.execution_status:
+                    raise TaskStateError(
+                        "execution_status can only change with a task status transition."
+                    )
+
+            for name in ("errors", "warnings"):
+                old_values = list(getattr(current, name))
+                new_values = list(getattr(validated, name))
+
+                if new_values[:len(old_values)] != old_values:
+                    raise TaskStateError(
+                        f"{name} is append-only."
+                    )
 
             if validated.status != current.status:
                 if validated.status not in TASK_TRANSITIONS.get(current.status, set()):
                     raise TaskStateError(
                         f"Invalid task transition: {current.status} -> {validated.status}"
                     )
+
                 if validated.status == "completed":
                     raise TaskStateError(
                         "Task completion requires verified acceptance; "
                         "this operation is not enabled in V2.3."
                     )
+
                 if validated.status == "needs_review":
                     incomplete = [
-                        item["step_id"] for item in validated.steps
+                        item["step_id"]
+                        for item in validated.steps
                         if item["status"] != "completed"
                     ]
+
                     if incomplete:
                         raise TaskStateError(
                             "Cannot enter needs_review with incomplete steps: "
                             f"{incomplete}"
                         )
 
+            old_ids = [item["step_id"] for item in current.steps]
+            new_ids = [item["step_id"] for item in validated.steps]
+
+            if old_ids != new_ids:
+                raise TaskStateError(
+                    "Steps cannot be added, removed, or reordered without a replan API."
+                )
+
             current_steps = {
-                item["step_id"]: item for item in current.steps
-            }
-            updated_steps = {
-                item["step_id"]: item for item in validated.steps
+                item["step_id"]: item
+                for item in current.steps
             }
 
-            if not set(current_steps).issubset(updated_steps):
-                raise TaskStateError("Existing steps cannot be removed.")
+            updated_steps = {
+                item["step_id"]: item
+                for item in validated.steps
+            }
 
             for step_id, old_item in current_steps.items():
                 new_item = updated_steps[step_id]
+
+                for name in ("step_id", "objective", "depends_on"):
+                    if new_item[name] != old_item[name]:
+                        raise TaskStateError(
+                            f"Step {step_id} field {name} is immutable."
+                        )
+
                 old_status = old_item["status"]
                 new_status = new_item["status"]
 
-                if new_status != old_status:
-                    if new_status not in STEP_TRANSITIONS.get(old_status, set()):
+                if new_status == old_status:
+                    if new_item != old_item:
                         raise TaskStateError(
-                            f"Invalid step transition: {old_status} -> {new_status}"
+                            f"Step {step_id} data cannot change without a status transition."
                         )
+                    continue
 
-                    if new_status == "ready":
-                        completed_ids = {
-                            key for key, value in updated_steps.items()
-                            if value["status"] == "completed"
-                        }
-                        missing = set(new_item["depends_on"]) - completed_ids
-                        if missing:
-                            raise TaskStateError(
-                                f"Step dependencies are incomplete: {sorted(missing)}"
-                            )
-
-                    if new_status == "completed":
-                        evidence = new_item["evidence"]
-                        success_count = (
-                            evidence.get("tool_calls_succeeded", 0)
-                            if isinstance(evidence, dict) else 0
-                        )
-                        if (
-                            isinstance(success_count, bool)
-                            or not isinstance(success_count, int)
-                            or success_count < 1
-                            or not new_item["final_message"].strip()
-                        ):
-                            raise TaskStateError(
-                                "Step completion requires successful tool evidence "
-                                "and a non-empty final message."
-                            )
-
-            for step_id, item in updated_steps.items():
-                if step_id not in current_steps and item["status"] != "pending":
+                if new_status not in STEP_TRANSITIONS.get(old_status, set()):
                     raise TaskStateError(
-                        "New steps must start in pending status."
+                        f"Invalid step transition: {old_status} -> {new_status}"
                     )
+
+                if new_status == "ready":
+                    completed_ids = {
+                        key
+                        for key, value in updated_steps.items()
+                        if value["status"] == "completed"
+                    }
+
+                    missing = set(new_item["depends_on"]) - completed_ids
+
+                    if missing:
+                        raise TaskStateError(
+                            f"Step dependencies are incomplete: {sorted(missing)}"
+                        )
 
             if expected_revision is not None:
                 if (
@@ -454,12 +650,16 @@ class TaskStateStore:
                     or not isinstance(expected_revision, int)
                     or expected_revision < 0
                 ):
-                    raise TaskStateError("expected_revision must be non-negative.")
+                    raise TaskStateError(
+                        "expected_revision must be non-negative."
+                    )
+
                 if current.revision != expected_revision:
                     raise TaskStateError(
                         f"Stale state revision: expected {expected_revision}, "
                         f"current {current.revision}."
                     )
+
             if validated.revision != current.revision:
                 raise TaskStateError(
                     "State revision must match the current stored revision."
@@ -470,6 +670,7 @@ class TaskStateStore:
                 "revision": current.revision + 1,
                 "updated_at": _now(),
             })
+
             self._write_atomic(path, updated)
             return updated
 
@@ -516,15 +717,18 @@ class TaskStateStore:
         state = self.load(task_id)
         data = state.to_dict()
         steps = data["steps"]
+
         index = next(
             (i for i, item in enumerate(steps) if item["step_id"] == step_id),
             None,
         )
+
         if index is None:
             raise TaskStateError(f"Unknown step: {step_id}")
 
         item = steps[index]
         old_status = item["status"]
+
         if new_status not in STEP_TRANSITIONS.get(old_status, set()):
             raise TaskStateError(
                 f"Invalid step transition: {old_status} -> {new_status}"
@@ -532,34 +736,96 @@ class TaskStateStore:
 
         if new_status == "ready":
             completed = {
-                step["step_id"] for step in steps
+                step["step_id"]
+                for step in steps
                 if step["status"] == "completed"
             }
+
             missing = set(item["depends_on"]) - completed
+
             if missing:
                 raise TaskStateError(
                     f"Step dependencies are incomplete: {sorted(missing)}"
                 )
 
-        if new_status == "completed":
+        evidence_copy = None
+
+        if evidence is not None:
             if not isinstance(evidence, Mapping):
-                raise TaskStateError("Completion requires evidence mapping.")
-            success_count = evidence.get("tool_calls_succeeded", 0)
-            message = final_message
-            if isinstance(success_count, bool) or not isinstance(success_count, int):
-                raise TaskStateError("Evidence success count must be an integer.")
-            if success_count < 1 or not isinstance(message, str) or not message.strip():
+                raise TaskStateError("evidence must be a mapping.")
+
+            evidence_copy = _json_copy(dict(evidence), "evidence")
+
+        if new_status == "completed":
+            if not isinstance(evidence_copy, dict):
+                raise TaskStateError(
+                    "Completion requires evidence mapping."
+                )
+
+            success_count = evidence_copy.get("tool_calls_succeeded")
+            failed_count = evidence_copy.get("tool_calls_failed", 0)
+
+            for name, value in (
+                ("tool_calls_succeeded", success_count),
+                ("tool_calls_failed", failed_count),
+            ):
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value < 0
+                ):
+                    raise TaskStateError(
+                        f"Evidence {name} must be a non-negative integer."
+                    )
+
+            if success_count < 1:
+                raise TaskStateError(
+                    "Completion requires successful tool evidence."
+                )
+
+            if not isinstance(final_message, str) or not final_message.strip():
                 raise TaskStateError(
                     "Completion requires successful tool evidence and final_message."
                 )
 
+            evidence_total = evidence_copy.get(
+                "tool_calls",
+                success_count + failed_count,
+            )
+
+            if (
+                isinstance(evidence_total, bool)
+                or not isinstance(evidence_total, int)
+                or evidence_total < 0
+            ):
+                raise TaskStateError(
+                    "Evidence tool_calls must be a non-negative integer."
+                )
+
+            if evidence_total < success_count + failed_count:
+                raise TaskStateError(
+                    "Evidence counters exceed evidence tool_calls."
+                )
+
+            if tool_calls_succeeded is None:
+                tool_calls_succeeded = success_count
+
+            if tool_calls_failed is None:
+                tool_calls_failed = failed_count
+
+            if tool_calls is None:
+                tool_calls = evidence_total
+
         item["status"] = new_status
-        if evidence is not None:
-            item["evidence"] = _json_copy(dict(evidence), "evidence")
+
+        if evidence_copy is not None:
+            item["evidence"] = evidence_copy
+
         if error is not None:
             if not isinstance(error, str):
                 raise TaskStateError("error must be a string.")
             item["error"] = error
+
         if final_message is not None:
             if not isinstance(final_message, str):
                 raise TaskStateError("final_message must be a string.")
@@ -571,16 +837,28 @@ class TaskStateStore:
             ("tool_calls_failed", tool_calls_failed),
         ):
             if value is not None:
-                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                    raise TaskStateError(f"{name} must be non-negative.")
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value < 0
+                ):
+                    raise TaskStateError(
+                        f"{name} must be non-negative."
+                    )
                 item[name] = value
 
         data["steps"] = steps
-        data["tool_calls"] = sum(x["tool_calls"] for x in steps)
+        data["tool_calls"] = sum(
+            step["tool_calls"]
+            for step in steps
+        )
+
         return self.save(
             TaskState.from_dict(data),
             expected_revision=(
-                state.revision if expected_revision is None else expected_revision
+                state.revision
+                if expected_revision is None
+                else expected_revision
             ),
         )
 
