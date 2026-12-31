@@ -1,0 +1,159 @@
+import asyncio
+import json
+
+import pytest
+
+from rigby2d_agent.llm_client import (
+    LLMMessage, LLMRequest, LLMResponse, ToolCall
+)
+from rigby2d_agent.model_escalation import MODEL_ESCALATION_TOOL_NAME
+from rigby2d_agent.model_escalation_flow import (
+    ModelEscalationProtocolError,
+    complete_with_model_escalation,
+)
+
+
+def escalation_call(name=MODEL_ESCALATION_TOOL_NAME):
+    return ToolCall(
+        id="escalate-1",
+        name=name,
+        arguments={
+            "reason": "reasoning_limit",
+            "unresolved_problem": "Cannot resolve the constraint conflict.",
+            "attempted_approaches": ["Checked dependency order."],
+            "remaining_objective": "Produce a valid plan.",
+            "context_summary": "The current task context.",
+        },
+    )
+
+
+class FakeSession:
+    def __init__(self, responses, accepted=True):
+        self.responses = list(responses)
+        self.accepted = accepted
+        self.escalated = False
+        self.requests = []
+        self.escalation_args = []
+
+    async def complete(self, request):
+        self.requests.append(request)
+        return self.responses.pop(0)
+
+    def request_escalation(self, request, *, phase, task_id=None):
+        self.escalation_args.append((request, phase, task_id))
+        if self.accepted:
+            self.escalated = True
+        return self.accepted
+
+
+class FakeClient:
+    def __init__(self, response):
+        self.response = response
+        self.requests = []
+
+    async def complete(self, request):
+        self.requests.append(request)
+        return self.response
+
+
+def response(content=None, calls=()):
+    return LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content=content,
+            tool_calls=tuple(calls),
+        )
+    )
+
+
+def request():
+    return LLMRequest(
+        messages=(
+            LLMMessage(role="system", content="system"),
+            LLMMessage(role="user", content="original context"),
+        ),
+        temperature=0.1,
+        max_output_tokens=100,
+    )
+
+
+def test_without_session_preserves_original_client_path():
+    expected = response('{"ok":true}')
+    client = FakeClient(expected)
+    actual = asyncio.run(
+        complete_with_model_escalation(
+            client, request(), phase="planning"
+        )
+    )
+    assert actual is expected
+    assert len(client.requests) == 1
+    assert client.requests[0].tools == ()
+
+
+def test_accepted_escalation_preserves_context_and_continues():
+    session = FakeSession([
+        response(calls=(escalation_call(),)),
+        response('{"ok":true}'),
+    ])
+    actual = asyncio.run(
+        complete_with_model_escalation(
+            object(), request(), session=session,
+            phase="planning", task_id="task-1",
+        )
+    )
+    assert actual.message.content == '{"ok":true}'
+    assert len(session.requests) == 2
+    assert len(session.requests[0].tools) == 1
+    assert session.requests[1].tools == ()
+    assert session.requests[1].messages[0].content == "system"
+    assert session.requests[1].messages[1].content == "original context"
+    assert session.requests[1].messages[2].tool_calls[0].id == "escalate-1"
+    assert session.requests[1].messages[3].role == "tool"
+    assert session.escalation_args[0][1:] == ("planning", "task-1")
+
+
+def test_rejected_escalation_continues_without_reoffering_control():
+    session = FakeSession([
+        response(calls=(escalation_call(),)),
+        response('{"ok":true}'),
+    ], accepted=False)
+    actual = asyncio.run(
+        complete_with_model_escalation(
+            object(), request(), session=session, phase="task_understanding"
+        )
+    )
+    assert actual.message.content == '{"ok":true}'
+    assert session.requests[1].tools == ()
+
+
+def test_mixed_tool_call_batch_is_rejected_before_escalation():
+    session = FakeSession([
+        response(calls=(
+            escalation_call(),
+            ToolCall(
+                id="ordinary-1",
+                name="inspect_project",
+                arguments={"path": "project"},
+            ),
+        ))
+    ])
+    with pytest.raises(ModelEscalationProtocolError, match="isolated"):
+        asyncio.run(
+            complete_with_model_escalation(
+                object(), request(), session=session, phase="planning"
+            )
+        )
+    assert session.escalation_args == []
+
+
+def test_non_escalation_tool_call_is_rejected():
+    session = FakeSession([
+        response(calls=(escalation_call("inspect_project"),))
+    ])
+    with pytest.raises(ModelEscalationProtocolError, match="isolated"):
+        asyncio.run(
+            complete_with_model_escalation(
+                object(), request(), session=session, phase="planning"
+            )
+        )
+    assert session.escalation_args == []

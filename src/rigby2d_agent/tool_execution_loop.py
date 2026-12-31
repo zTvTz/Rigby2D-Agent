@@ -12,11 +12,14 @@ from rigby2d_agent.llm_client import (
     LLMResponse,
     ToolSpec,
 )
-from rigby2d_agent.mcp_runtime import MCPRuntimeError
+from rigby2d_agent.tool_permissions import is_tool_permitted
+from rigby2d_agent.mcp_runtime import MCPRuntime, MCPRuntimeError
 from rigby2d_agent.tool_validator import (
     ToolValidationError,
     ToolValidator,
 )
+from .model_escalation import (MODEL_ESCALATION_TOOL_NAME, ModelEscalationRequest, model_escalation_tool_spec)
+from .model_escalation_session import ModelEscalationSession
 
 
 class ToolExecutionError(Exception):
@@ -62,6 +65,9 @@ class ToolExecutionLoop:
         allow_project_edits: bool = False,
         allow_destructive_actions: bool = False,
         event_callback: Callable[..., Any] | None = None,
+        escalation_session: ModelEscalationSession | None = None,
+        task_id: str | None = None,
+        escalation_before_accept: Callable[[ModelEscalationRequest, str], None] | None = None,
     ):
         if not callable(getattr(llm_client, "complete", None)):
             raise TypeError("llm_client must implement complete().")
@@ -103,6 +109,15 @@ class ToolExecutionLoop:
         if event_callback is not None and not callable(event_callback):
             raise TypeError("event_callback must be callable.")
         self.event_callback = event_callback
+        if escalation_session is not None and not (callable(getattr(escalation_session, 'complete', None)) and callable(getattr(escalation_session, 'request_escalation', None)) and isinstance(getattr(escalation_session, 'escalated', None), bool)):
+            raise TypeError('escalation_session must be a ModelEscalationSession or None.')
+        if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+            raise ValueError('task_id must be a non-empty string or None.')
+        if escalation_before_accept is not None and not callable(escalation_before_accept):
+            raise TypeError("escalation_before_accept must be callable or None.")
+        self.escalation_session = escalation_session
+        self.task_id = task_id
+        self.escalation_before_accept = escalation_before_accept
 
         self.tools = tuple(
             ToolSpec(
@@ -112,6 +127,9 @@ class ToolExecutionLoop:
             )
             for item in retrieval["selected"]
         )
+        self._schemas_by_name = {
+            item.name: item.input_schema for item in self.tools
+        }
 
     @staticmethod
     def _permission_allowed(
@@ -120,20 +138,12 @@ class ToolExecutionLoop:
         allow_project_edits: bool,
         allow_destructive_actions: bool,
     ) -> bool:
-        "Fail closed unless runtime annotations prove permission."
-        annotations = tool.get("annotations")
-        if not isinstance(annotations, Mapping):
-            return False
-
-        read_only = annotations.get("readOnlyHint")
-        destructive = annotations.get("destructiveHint")
-        if not isinstance(read_only, bool) or not isinstance(destructive, bool):
-            return False
-        if read_only:
-            return destructive is False
-        if destructive:
-            return allow_project_edits and allow_destructive_actions
-        return allow_project_edits
+        """Authorize from the trusted local tool inventory, not MCP annotations."""
+        return is_tool_permitted(
+            tool.get("name"),
+            allow_project_edits=allow_project_edits,
+            allow_destructive_actions=allow_destructive_actions,
+        )
 
     @staticmethod
     def _fingerprint(tool_name: str, arguments: Any) -> str:
@@ -205,7 +215,24 @@ class ToolExecutionLoop:
             finish_reason=finish_reason,
         )
 
-    async def _emit_event(self, event: str, tool_call) -> None:
+    async def _emit_event(
+        self, event: str, tool_call, payload=None
+    ) -> None:
+        target = self.llm_client
+        if self.escalation_session is not None:
+            target = getattr(self.escalation_session, '_coordinator', target)
+        observer = getattr(target, 'dialogue_observer', None)
+        callback = getattr(observer, 'record_tool_event', None)
+        if callable(callback):
+            try:
+                callback(
+                    event=event,
+                    task_id=self.task_id,
+                    tool_call=tool_call,
+                    payload=payload,
+                )
+            except Exception:
+                pass
         if self.event_callback is None:
             return
 
@@ -236,16 +263,27 @@ class ToolExecutionLoop:
 
         seen_ids = set()
         failed_fingerprints = set()
+        escalation_attempted = False
 
         for _ in range(self.max_rounds):
+            request_tools = self.tools
+            if (self.escalation_session is not None
+                    and not escalation_attempted
+                    and not self.escalation_session.escalated):
+                request_tools = self.tools + (model_escalation_tool_spec(),)
             request = LLMRequest(
                 messages=tuple(messages),
-                tools=self.tools,
+                tools=request_tools,
                 temperature=self.temperature,
                 max_output_tokens=self.max_output_tokens,
+                phase='execution',
+                task_id=self.task_id,
             )
 
-            response = await self.llm_client.complete(request)
+            if self.escalation_session is None:
+                response = await self.llm_client.complete(request)
+            else:
+                response = await self.escalation_session.complete(request)
             rounds += 1
 
             if not isinstance(response, LLMResponse):
@@ -298,6 +336,55 @@ class ToolExecutionLoop:
                 current_ids.add(tool_call.id)
 
             seen_ids.update(current_ids)
+
+            escalation_calls = [
+                item for item in tool_calls
+                if item.name == MODEL_ESCALATION_TOOL_NAME
+            ]
+            if escalation_calls:
+                if self.escalation_session is None:
+                    raise ToolExecutionError(
+                        'Model escalation is unavailable without a task session.'
+                    )
+                if len(tool_calls) != 1:
+                    raise ToolExecutionError(
+                        'Escalation must be the only call in its response batch.'
+                    )
+                if escalation_attempted:
+                    raise ToolExecutionError(
+                        'Only one escalation request is allowed per execution loop.'
+                    )
+                escalation_call = escalation_calls[0]
+                try:
+                    escalation_request = ModelEscalationRequest.from_tool_call(
+                        escalation_call
+                    )
+                    escalation_options = {
+                        'phase': 'execution',
+                        'task_id': self.task_id,
+                    }
+                    if self.escalation_before_accept is not None:
+                        escalation_options['before_accept'] = self.escalation_before_accept
+                    accepted = self.escalation_session.request_escalation(
+                        escalation_request,
+                        **escalation_options,
+                    )
+                except Exception as exc:
+                    raise ToolExecutionError(
+                        f'Invalid model escalation request: {type(exc).__name__}: {exc}'
+                    ) from exc
+                messages.append(
+                    self._tool_message(
+                        escalation_call,
+                        {
+                            'ok': bool(accepted),
+                            'status': 'accepted' if accepted else 'rejected',
+                            'continue': True,
+                        },
+                    )
+                )
+                escalation_attempted = True
+                continue
 
             for index, tool_call in enumerate(tool_calls):
                 if calls >= self.max_tool_calls:
@@ -363,6 +450,19 @@ class ToolExecutionLoop:
                         raise ToolPermissionError("Runtime tool definition is not a mapping.")
                     if runtime_tool.get("name") != tool_call.name:
                         raise ToolPermissionError("Runtime tool definition name mismatch.")
+
+                    expected_schema = self._schemas_by_name.get(tool_call.name)
+                    runtime_schema = runtime_tool.get("inputSchema")
+                    if (
+                        not isinstance(expected_schema, Mapping)
+                        or not isinstance(runtime_schema, Mapping)
+                        or runtime_schema != expected_schema
+                    ):
+                        raise ToolExecutionError(
+                            f"Runtime schema missing or drift detected for "
+                            f"{tool_call.name!r}; tool execution was blocked."
+                        )
+
                     if not self._permission_allowed(
                         runtime_tool,
                         allow_project_edits=self.allow_project_edits,
@@ -370,13 +470,20 @@ class ToolExecutionLoop:
                     ):
                         raise ToolPermissionError(
                             f"Permission denied for tool {tool_call.name!r}: "
-                            "missing or insufficient MCP annotations/permissions."
+                            "tool is not trusted by the local permission policy or required permissions are disabled."
                         )
 
-                    result = await self.mcp_runtime.call_tool(
-                        tool_call.name,
-                        dict(tool_call.arguments),
-                    )
+                    if isinstance(self.mcp_runtime, MCPRuntime):
+                        result = await self.mcp_runtime.call_tool(
+                            tool_call.name,
+                            dict(tool_call.arguments),
+                            expected_schema=expected_schema,
+                        )
+                    else:
+                        result = await self.mcp_runtime.call_tool(
+                            tool_call.name,
+                            dict(tool_call.arguments),
+                        )
 
                     if not isinstance(result, Mapping):
                         raise ToolExecutionError(
@@ -397,7 +504,6 @@ class ToolExecutionLoop:
                         self._tool_message(tool_call, payload)
                     )
                     succeeded += 1
-                    await self._emit_event("succeeded", tool_call)
 
                 except ToolPermissionError as exc:
                     failed_fingerprints.add(fingerprint)
@@ -444,6 +550,11 @@ class ToolExecutionLoop:
                                 f"{type(exc).__name__}: {exc}",
                             ),
                         )
+                    )
+
+                else:
+                    await self._emit_event(
+                        "succeeded", tool_call, payload=payload
                     )
 
         return self._result(

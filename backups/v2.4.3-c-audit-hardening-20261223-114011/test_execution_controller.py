@@ -1,0 +1,666 @@
+
+import asyncio
+import json
+
+import pytest
+
+from rigby2d_agent.task_understanding import TaskDefinition
+from rigby2d_agent.dynamic_planner import ExecutionPlan, PlanStep
+from rigby2d_agent.execution_controller import (
+    ExecutionController,
+    ExecutionControllerError,
+)
+
+
+def make_task(**overrides):
+    values = {
+        "schema_version": "1.0",
+        "original_request": "Inspect the project.",
+        "goal": "Inspect the project.",
+        "scope": ("Project structure",),
+        "constraints": ("Do not modify project files.",),
+        "expected_artifacts": ("Inspection report",),
+        "acceptance_criteria": ("Report structure.",),
+        "risk_level": "low",
+        "allowed_operations": ("inspect",),
+        "clarification_required": False,
+        "clarification_questions": (),
+    }
+    values.update(overrides)
+    return TaskDefinition(**values)
+
+
+def make_step(step_id="inspect", depends_on=(), objective=None):
+    return PlanStep(
+        step_id=step_id,
+        objective=objective or f"Inspect {step_id}.",
+        depends_on=tuple(depends_on),
+        expected_outputs=("Inspection result",),
+        verification_criteria=("Tool evidence is present.",),
+        risk_notes=(),
+    )
+
+
+def make_plan(steps=None, revision=1):
+    return ExecutionPlan(
+        schema_version="1.0",
+        task_goal="Inspect the project.",
+        rationale="Inspect the requested project.",
+        steps=tuple(steps or [make_step()]),
+        replan_rationale="" if revision == 1 else "Adjust after feedback.",
+        revision=revision,
+    )
+
+
+class FakeLLM:
+    async def complete(self, request):
+        raise AssertionError("Fake execution loop should own model calls.")
+
+
+class FakeRuntime:
+    def __init__(self):
+        self.tools = [{
+            "name": "inspect_project",
+            "description": "Inspect a project.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+            },
+            "inputSchema": {"type": "object", "properties": {}},
+        }]
+
+    def list_tools(self):
+        return list(self.tools)
+
+    def get_tool(self, name):
+        return {"name": name, "annotations": {
+            "readOnlyHint": True, "destructiveHint": False
+        }}
+
+    async def call_tool(self, name, arguments):
+        raise AssertionError("Controller must not call MCP directly.")
+
+
+class FakeRetriever:
+    def __init__(self, empty=False):
+        self.calls = []
+        self.empty = empty
+
+    def retrieve(self, task, tools, top_k=None):
+        self.calls.append((task, tools, top_k))
+        return {"selected": [] if self.empty else [{
+            "name": "inspect_project",
+            "description": "Inspect a project.",
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+            },
+            "inputSchema": {"type": "object", "properties": {}},
+        }]}
+
+
+class FakeUnderstanding:
+    async def understand(self, task):
+        return make_task(original_request=task)
+
+
+class FakePlanner:
+    def __init__(self, plan=None, replanned=None):
+        self.initial = plan or make_plan()
+        self.replanned = replanned
+        self.replan_calls = []
+
+    async def plan(self, task):
+        return self.initial
+
+    async def replan(self, task, current_plan, feedback, *, current_state=None):
+        self.replan_calls.append((feedback, current_state))
+        if self.replanned is None:
+            raise RuntimeError("No replan configured.")
+        return self.replanned
+
+
+class FakeLoop:
+    def __init__(self, result):
+        self.result = result
+        self.calls = []
+
+    async def run(self, task, system_prompt):
+        self.calls.append((task, system_prompt))
+        return self.result
+
+
+class FakeResult:
+    def __init__(
+        self,
+        status="model_completed",
+        final_message="Tool execution finished.",
+        tool_calls=1,
+        succeeded=1,
+        failed=0,
+        finish_reason="stop",
+    ):
+        self.status = status
+        self.final_message = final_message
+        self.tool_calls = tool_calls
+        self.tool_calls_succeeded = succeeded
+        self.tool_calls_failed = failed
+        self.finish_reason = finish_reason
+
+
+def controller(
+    *,
+    plan=None,
+    result=None,
+    retriever=None,
+    planner=None,
+    understanding=None,
+    verifier=None,
+    factory=None,
+    **kwargs,
+):
+    loops = []
+
+    def default_factory(**options):
+        loop = FakeLoop(result or FakeResult())
+        loop.options = options
+        loops.append(loop)
+        return loop
+
+    instance = ExecutionController(
+        llm_client=FakeLLM(),
+        mcp_runtime=FakeRuntime(),
+        tool_retriever=retriever or FakeRetriever(),
+        task_understanding=understanding or FakeUnderstanding(),
+        dynamic_planner=planner or FakePlanner(plan=plan),
+        task_verifier=verifier,
+        execution_loop_factory=factory or default_factory,
+        **kwargs,
+    )
+    return instance, loops
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_executes_plan_step_and_returns_needs_review():
+    instance, loops = controller()
+    report = run(instance.run(make_task()))
+
+    assert report.status == "needs_review"
+    assert report.execution_status == "execution_completed"
+    assert report.steps[0]["status"] == "completed"
+    assert report.tool_calls == 1
+    assert len(loops) == 1
+    assert loops[0].options["allow_project_edits"] is False
+    assert loops[0].options["allow_destructive_actions"] is False
+    assert "acceptance_criteria" in report.to_dict()["task_definition"]
+
+
+def test_string_task_uses_task_understanding():
+    instance, _ = controller()
+    report = run(instance.run("Inspect the project."))
+
+    assert report.task_definition["original_request"] == "Inspect the project."
+
+
+def test_clarification_stops_before_planning_or_tools():
+    task = make_task(
+        clarification_required=True,
+        clarification_questions=("Which project file?",),
+    )
+    instance, loops = controller()
+    report = run(instance.run(task))
+
+    assert report.status == "clarification_required"
+    assert report.execution_status == "not_started"
+    assert report.clarification_questions == ("Which project file?",)
+    assert loops == []
+
+
+def test_dependency_order_is_respected():
+    plan = make_plan([
+        make_step("second", ("first",)),
+        make_step("first"),
+    ])
+    instance, loops = controller(plan=plan)
+    report = run(instance.run(make_task()))
+
+    assert report.execution_status == "execution_completed"
+    assert [item["step_id"] for item in report.steps] == ["first", "second"]
+    assert len(loops) == 2
+
+
+def test_each_step_gets_fresh_tool_retrieval_and_loop():
+    plan = make_plan([make_step("one"), make_step("two", ("one",))])
+    retriever = FakeRetriever()
+    instance, loops = controller(plan=plan, retriever=retriever)
+
+    run(instance.run(make_task()))
+
+    assert len(retriever.calls) == 2
+    assert len(loops) == 2
+    assert loops[0] is not loops[1]
+
+
+def test_no_tool_retrieval_blocks_execution():
+    instance, loops = controller(retriever=FakeRetriever(empty=True))
+    report = run(instance.run(make_task()))
+
+    assert report.status == "blocked"
+    assert report.execution_status == "step_failed"
+    assert loops == []
+
+
+def test_model_text_without_successful_tool_call_is_not_completion():
+    instance, _ = controller(result=FakeResult(tool_calls=0, succeeded=0))
+    report = run(instance.run(make_task()))
+
+    assert report.status == "blocked"
+    assert report.steps[0]["status"] == "failed"
+
+
+def test_tool_failure_is_not_counted_as_completed():
+    instance, _ = controller(
+        result=FakeResult(tool_calls=1, succeeded=0, failed=1)
+    )
+    report = run(instance.run(make_task()))
+
+    assert report.status == "blocked"
+    assert report.steps[0]["status"] == "failed"
+
+
+def test_failed_step_replans_with_bounded_feedback():
+    replanned = make_plan(
+        [make_step("inspect", objective="Inspect with an alternate approach.")],
+        revision=2,
+    )
+    planner = FakePlanner(
+        plan=make_plan(),
+        replanned=replanned,
+    )
+    results = iter([
+        FakeResult(status="incomplete", final_message="Blocked."),
+        FakeResult(),
+    ])
+    loops = []
+
+    def factory(**options):
+        loop = FakeLoop(next(results))
+        loops.append(loop)
+        return loop
+
+    instance, _ = controller(
+        planner=planner,
+        factory=factory,
+        max_replans=1,
+    )
+    report = run(instance.run(make_task()))
+
+    assert report.replans == 1
+    assert report.execution_status == "execution_completed"
+    assert len(planner.replan_calls) == 1
+    assert "failed" in planner.replan_calls[0][0].lower()
+    assert len(loops) == 2
+
+
+def test_replan_cannot_remove_completed_step():
+    plan = make_plan([
+        make_step("first"),
+        make_step("second", ("first",)),
+    ])
+    changed = make_plan([make_step("second")], revision=2)
+    planner = FakePlanner(plan=plan, replanned=changed)
+    results = iter([
+        FakeResult(),
+        FakeResult(status="incomplete", final_message="Cannot continue."),
+    ])
+
+    def factory(**options):
+        return FakeLoop(next(results))
+
+    instance, _ = controller(
+        planner=planner,
+        factory=factory,
+        max_replans=1,
+    )
+    report = run(instance.run(make_task()))
+
+    assert report.status == "blocked"
+    assert report.execution_status == "replanning_rejected"
+    assert any("completed step" in item.lower() for item in report.errors)
+
+
+def test_replan_cannot_repeat_identical_failed_step():
+    planner = FakePlanner(
+        plan=make_plan(),
+        replanned=make_plan(revision=2),
+    )
+    instance, _ = controller(
+        planner=planner,
+        result=FakeResult(status="incomplete"),
+        max_replans=1,
+    )
+    report = run(instance.run(make_task()))
+
+    assert report.status == "blocked"
+    assert report.execution_status == "blocked"
+    assert any("repeat" in item.lower() for item in report.errors)
+
+
+def test_max_step_limit_is_enforced():
+    plan = make_plan([
+        make_step("one"),
+        make_step("two", ("one",)),
+    ])
+    instance, _ = controller(plan=plan, max_steps=1)
+    report = run(instance.run(make_task()))
+
+    assert report.status == "blocked"
+    assert report.execution_status == "limit_reached"
+
+
+def test_verifier_result_is_reported_but_acceptance_is_not_claimed():
+    class Verifier:
+        async def verify(self, task, project_path, animation_name=None):
+            return {"status": "passed", "passed": ["structure"]}
+
+    instance, _ = controller(verifier=Verifier())
+    report = run(instance.run(make_task(), project_path="TestCharacter"))
+
+    assert report.verification["status"] == "passed"
+    assert report.status == "needs_review"
+    assert any("acceptance" in item.lower() for item in report.warnings)
+
+
+def test_invalid_constructor_limits_are_rejected():
+    with pytest.raises(ExecutionControllerError):
+        controller(max_steps=0)
+
+
+def test_report_to_dict_returns_json_compatible_data():
+    instance, _ = controller()
+    report = run(instance.run(make_task()))
+    exported = report.to_dict()
+
+    import json
+    encoded = json.dumps(exported, ensure_ascii=False)
+    assert '"needs_review"' in encoded
+    assert isinstance(exported["steps"], list)
+# ---------------------------------------------------------------------------
+# V2.4.3-B: human-authorized persisted resume tests
+# ---------------------------------------------------------------------------
+
+from rigby2d_agent.task_state import TaskStateStore
+
+
+def _make_interrupted_resume_task(tmp_path):
+    task = make_task()
+    plan = make_plan([
+        make_step("first"),
+        make_step("second", ("first",)),
+    ])
+    store = TaskStateStore(tmp_path)
+    task_id = "resume-controller-test"
+
+    state = store.create(
+        task_id,
+        task_definition=task.to_dict(),
+        plan=plan.to_dict(),
+    )
+    state = store.transition_task(
+        task_id, "planning", execution_status="planning",
+        expected_revision=state.revision,
+    )
+    state = store.transition_task(
+        task_id, "executing", execution_status="executing",
+        expected_revision=state.revision,
+    )
+
+    # First step completed before interruption.
+    state = store.transition_step(
+        task_id, "first", "ready", expected_revision=state.revision,
+    )
+    state = store.transition_step(
+        task_id, "first", "running", expected_revision=state.revision,
+    )
+    state = store.record_step_progress(
+        task_id, "first", "started", expected_revision=state.revision,
+    )
+    state = store.record_step_progress(
+        task_id, "first", "succeeded", expected_revision=state.revision,
+    )
+    state = store.transition_step(
+        task_id,
+        "first",
+        "completed",
+        evidence={
+            "tool_calls": 1,
+            "tool_calls_succeeded": 1,
+            "tool_calls_failed": 0,
+        },
+        final_message="First step completed.",
+        tool_calls=1,
+        tool_calls_succeeded=1,
+        tool_calls_failed=0,
+        expected_revision=state.revision,
+    )
+
+    # Second step was running when the process stopped. Its tool outcome
+    # remains unknown and must not be converted into a failure.
+    state = store.transition_step(
+        task_id, "second", "ready", expected_revision=state.revision,
+    )
+    state = store.transition_step(
+        task_id, "second", "running", expected_revision=state.revision,
+    )
+    state = store.record_step_progress(
+        task_id, "second", "started", expected_revision=state.revision,
+    )
+
+    state = store.recover_interrupted(task_id)
+
+    state = store.authorize_interrupted_step_retry(
+        task_id,
+        "second",
+        expected_revision=state.revision,
+        reviewer_rationale="Reviewed the uncertain external side effect.",
+        acknowledge_possible_duplicate_side_effects=True,
+    )
+
+    return task, plan, store, task_id, state
+
+
+class _ResumeFakeLoop:
+    def __init__(self, result, options):
+        self.result = result
+        self.options = options
+
+    async def run(self, task, system_prompt):
+        callback = self.options["event_callback"]
+        marker = object()
+        await callback("started", marker)
+
+        if self.result.status == "model_completed":
+            await callback("succeeded", marker)
+        else:
+            await callback("failed", marker)
+
+        return self.result
+
+
+def _resume_controller(store, result):
+    loops = []
+
+    def factory(**options):
+        loop = _ResumeFakeLoop(result, options)
+        loops.append(loop)
+        return loop
+
+    instance, _ = controller(
+        factory=factory,
+        task_state_store=store,
+    )
+    return instance, loops
+
+
+def _authorize_resume(store, task_id, state):
+    return store.authorize_interrupted_task_resume(
+        task_id,
+        expected_revision=state.revision,
+        reviewer_rationale="Reviewed the interrupted task before resuming.",
+        acknowledge_possible_duplicate_side_effects=True,
+    )
+
+
+def test_resume_preserves_completed_steps_and_cumulative_unknown_calls(tmp_path):
+    task, plan, store, task_id, state = _make_interrupted_resume_task(tmp_path)
+    state = _authorize_resume(store, task_id, state)
+
+    instance, loops = _resume_controller(store, FakeResult())
+    report = run(instance.resume(task_id))
+
+    persisted = store.load(task_id)
+    first = next(item for item in persisted.steps if item["step_id"] == "first")
+    second = next(item for item in persisted.steps if item["step_id"] == "second")
+
+    assert report.status == "needs_review"
+    assert report.execution_status == "execution_completed"
+    assert persisted.status == "needs_review"
+    assert first["status"] == "completed"
+    assert first["tool_calls"] == 1
+    assert second["status"] == "completed"
+
+    # One old call is still unknown; one new call succeeded.
+    assert second["tool_calls"] == 2
+    assert second["tool_calls_succeeded"] == 1
+    assert second["tool_calls_failed"] == 0
+    assert persisted.tool_calls == 3
+    assert len(loops) == 1
+    assert len(report.steps) == 2
+    assert report.steps[0]["step_id"] == "first"
+    assert report.steps[0]["status"] == "completed"
+
+
+def test_resume_rejects_missing_task_level_authorization(tmp_path):
+    task, plan, store, task_id, state = _make_interrupted_resume_task(tmp_path)
+
+    instance, loops = _resume_controller(store, FakeResult())
+
+    with pytest.raises(ExecutionControllerError):
+        run(instance.resume(task_id))
+
+    assert loops == []
+    persisted = store.load(task_id)
+    assert persisted.status == "blocked"
+    assert persisted.execution_status == "interrupted_recovery_required"
+
+
+def test_resume_failure_blocks_task_without_replanning(tmp_path):
+    task, plan, store, task_id, state = _make_interrupted_resume_task(tmp_path)
+    state = _authorize_resume(store, task_id, state)
+
+    failed_result = FakeResult(
+        status="incomplete",
+        final_message="The resumed operation did not complete.",
+        tool_calls=1,
+        succeeded=0,
+        failed=1,
+    )
+    instance, loops = _resume_controller(store, failed_result)
+
+    report = run(instance.resume(task_id))
+    persisted = store.load(task_id)
+
+    second = next(item for item in persisted.steps if item["step_id"] == "second")
+
+    assert report.status == "blocked"
+    assert report.execution_status == "resume_step_failed"
+    assert persisted.status == "blocked"
+    assert persisted.execution_status == "resume_step_failed"
+    assert second["status"] == "failed"
+
+    # The interrupted call remains unresolved; only the retry is failed.
+    assert second["tool_calls"] == 2
+    assert second["tool_calls_succeeded"] == 0
+    assert second["tool_calls_failed"] == 1
+    assert len(loops) == 1
+    assert instance.dynamic_planner.replan_calls == []
+
+def test_concurrent_resume_is_rejected_without_corrupting_active_resume(tmp_path):
+    task, plan, store, task_id, state = _make_interrupted_resume_task(tmp_path)
+    state = _authorize_resume(store, task_id, state)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    loops = []
+
+    class BlockingResumeLoop:
+        def __init__(self, options):
+            self.options = options
+
+        async def run(self, task, system_prompt):
+            callback = self.options["event_callback"]
+            marker = object()
+
+            await callback("started", marker)
+            entered.set()
+
+            await release.wait()
+
+            await callback("succeeded", marker)
+            return FakeResult()
+
+    def factory(**options):
+        loop = BlockingResumeLoop(options)
+        loops.append(loop)
+        return loop
+
+    instance, _ = controller(
+        factory=factory,
+        task_state_store=store,
+    )
+
+    async def exercise():
+        first_resume = asyncio.create_task(instance.resume(task_id))
+
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+
+            with pytest.raises(
+                ExecutionControllerError,
+                match="already active",
+            ):
+                await instance.resume(task_id)
+
+            persisted = store.load(task_id)
+
+            assert persisted.status == "executing"
+            assert persisted.execution_status == "manual_resume_authorized"
+
+            second = next(
+                item for item in persisted.steps
+                if item["step_id"] == "second"
+            )
+
+            assert second["status"] == "running"
+            assert len(loops) == 1
+
+        finally:
+            release.set()
+
+        return await asyncio.wait_for(first_resume, timeout=10)
+
+    report = run(exercise())
+
+    persisted = store.load(task_id)
+    second = next(
+        item for item in persisted.steps
+        if item["step_id"] == "second"
+    )
+
+    assert report.status == "needs_review"
+    assert persisted.status == "needs_review"
+    assert second["status"] == "completed"
+    assert len(loops) == 1

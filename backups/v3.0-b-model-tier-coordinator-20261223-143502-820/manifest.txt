@@ -1,0 +1,11 @@
+V3.0-B Model Tier Coordinator
+Timestamp: 20261223-143502-820
+Project: D:\AIProjects\Rigby2D-Agent
+
+Original target state:
+src\rigby2d_agent\model_tier_coordinator.py : ABSENT
+tests\test_model_tier_coordinator.py   : ABSENT
+
+Rollback rule:
+Delete only the two files created by this operation.
+Do not modify any pre-existing project files.

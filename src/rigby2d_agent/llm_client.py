@@ -86,6 +86,9 @@ class LLMRequest:
     tools: tuple[ToolSpec, ...] = ()
     temperature: float | None = None
     max_output_tokens: int | None = None
+    response_format: Mapping[str, Any] | None = None
+    phase: str | None = None
+    task_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.messages:
@@ -101,6 +104,9 @@ class LLMRequest:
 
         if len(tool_names) != len(set(tool_names)):
             raise ValueError("Tool names in a request must be unique.")
+
+        if self.response_format is not None and not isinstance(self.response_format, Mapping):
+            raise TypeError("response_format must be a mapping or None.")
 
         if self.max_output_tokens is not None:
             if self.max_output_tokens <= 0:

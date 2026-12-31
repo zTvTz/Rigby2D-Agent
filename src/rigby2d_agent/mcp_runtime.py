@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import copy
 import json
 import shutil
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from jsonschema import Draft202012Validator
 
 
 MCP_SERVER = Path(r"D:\AIProjects\Rigby2D-MCP\src\mcp\server.js")
@@ -25,6 +27,7 @@ class MCPRuntime:
         self.session = None
         self.tools = {}
         self._stack = None
+        self._tools_lock = asyncio.Lock()
 
     async def connect(self):
         if self.session is not None:
@@ -80,12 +83,13 @@ class MCPRuntime:
             raise
 
     async def close(self):
-        if self._stack is not None:
-            await self._stack.aclose()
+        async with self._tools_lock:
+            if self._stack is not None:
+                await self._stack.aclose()
 
-        self._stack = None
-        self.session = None
-        self.tools.clear()
+            self._stack = None
+            self.session = None
+            self.tools.clear()
 
     async def __aenter__(self):
         return await self.connect()
@@ -110,100 +114,111 @@ class MCPRuntime:
         if self.session is None:
             raise MCPRuntimeError("MCP 尚未连接")
 
-        response = await self.session.list_tools()
+        async with self._tools_lock:
+            candidate = {}
 
-        self.tools = {}
+            try:
+                response = await self.session.list_tools()
+                discovered = response.tools
+                for tool in discovered:
+                    data = copy.deepcopy(self._to_dict(tool))
+                    name = data.get("name")
 
-        for tool in response.tools:
-            data = self._to_dict(tool)
+                    if not isinstance(name, str) or not name.strip():
+                        raise MCPRuntimeError("发现没有有效名称的 MCP 工具")
+                    if name in candidate:
+                        raise MCPRuntimeError(f"发现重复的 MCP 工具名称：{name}")
 
-            name = data.get("name")
+                    schema = data.get("inputSchema")
+                    if not isinstance(schema, dict):
+                        raise MCPRuntimeError(
+                            f"MCP 工具 {name!r} 缺少有效 inputSchema"
+                        )
+                    if schema.get("type") != "object":
+                        raise MCPRuntimeError(
+                            f"MCP 工具 {name!r} 的 inputSchema 根类型必须为 object"
+                        )
 
-            if not name:
+                    try:
+                        Draft202012Validator.check_schema(schema)
+                    except Exception as exc:
+                        raise MCPRuntimeError(
+                            f"MCP 工具 {name!r} 的 inputSchema 无效：{exc}"
+                        ) from exc
+
+                    candidate[name] = data
+            except MCPRuntimeError:
+                raise
+            except Exception as exc:
                 raise MCPRuntimeError(
-                    "发现没有名称的 MCP 工具"
-                )
+                    f"MCP 工具发现或校验失败：{type(exc).__name__}: {exc}"
+                ) from exc
 
-            self.tools[name] = data
+            # Publish only after the complete candidate snapshot is valid.
+            self.tools = candidate
 
-        print(
-            f"[MCP] 工具缓存完成：{len(self.tools)} 个"
-        )
-
-        return self.tools
+            print(f"[MCP] 工具缓存完成：{len(candidate)} 个")
+            return copy.deepcopy(candidate)
 
     def list_tools(self):
-        return [
-            dict(tool)
-            for tool in self.tools.values()
-        ]
+        return copy.deepcopy(list(self.tools.values()))
 
     def get_tool(self, name):
         tool = self.tools.get(name)
-
         if tool is None:
-            raise MCPRuntimeError(
-                f"不存在 MCP 工具：{name}"
+            raise MCPRuntimeError(f"不存在 MCP 工具：{name}")
+        return copy.deepcopy(tool)
+
+    async def call_tool(self, name, arguments=None, *, expected_schema=None):
+        async with self._tools_lock:
+            if self.session is None:
+                raise MCPRuntimeError("MCP 尚未连接")
+
+            current = self.tools.get(name)
+            if current is None:
+                raise MCPRuntimeError(f"不存在 MCP 工具：{name}")
+
+            if expected_schema is not None:
+                if current.get("inputSchema") != expected_schema:
+                    raise MCPRuntimeError(
+                        f"MCP 工具 {name!r} 的 schema 已变化，拒绝执行"
+                    )
+
+            if arguments is None:
+                arguments = {}
+
+            if not isinstance(arguments, dict):
+                raise TypeError("工具参数必须是 JSON 对象（Python dict）")
+
+            try:
+                json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise TypeError(f"工具参数不是有效 JSON：{exc}") from exc
+
+            print(f"[MCP] 正在调用：{name}")
+            result = await self.session.call_tool(
+                name=name,
+                arguments=arguments,
             )
 
-        return dict(tool)
+            data = self._to_dict(result)
+            output = {
+                "tool": name,
+                "isError": bool(data.get("isError", False)),
+                "content": data.get("content", []),
+            }
 
-    async def call_tool(self, name, arguments=None):
-        if self.session is None:
-            raise MCPRuntimeError("MCP 尚未连接")
+            structured = data.get("structuredContent")
+            if structured is not None:
+                output["structuredContent"] = structured
 
-        if name not in self.tools:
-            raise MCPRuntimeError(
-                f"不存在 MCP 工具：{name}"
-            )
-
-        if arguments is None:
-            arguments = {}
-
-        if not isinstance(arguments, dict):
-            raise TypeError(
-                "工具参数必须是 JSON 对象（Python dict）"
-            )
-
-        # 确保参数可以序列化为 JSON
-        try:
-            json.dumps(arguments, ensure_ascii=False)
-        except (TypeError, ValueError) as exc:
-            raise TypeError(
-                f"工具参数不是有效 JSON：{exc}"
-            ) from exc
-
-        print(f"[MCP] 正在调用：{name}")
-
-        result = await self.session.call_tool(
-            name=name,
-            arguments=arguments,
-        )
-
-        data = self._to_dict(result)
-
-        output = {
-            "tool": name,
-            "isError": bool(data.get("isError", False)),
-            "content": data.get("content", []),
-        }
-
-        structured = data.get("structuredContent")
-
-        if structured is not None:
-            output["structuredContent"] = structured
-
-        if output["isError"]:
-            raise MCPRuntimeError(
-                "MCP 工具执行失败："
-                + json.dumps(
-                    output,
-                    ensure_ascii=False,
-                    default=str,
+            if output["isError"]:
+                raise MCPRuntimeError(
+                    "MCP 工具执行失败："
+                    + json.dumps(output, ensure_ascii=False, default=str)
                 )
-            )
 
-        return output
+            return output
 
 
 async def main():

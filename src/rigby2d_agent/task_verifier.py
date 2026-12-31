@@ -5,7 +5,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from rigby2d_agent.mcp_runtime import WORKSPACE
+from rigby2d_agent.mcp_runtime import MCPRuntime, WORKSPACE
+from rigby2d_agent.tool_permissions import is_read_only_tool
 
 
 class TaskVerifier:
@@ -33,12 +34,22 @@ class TaskVerifier:
         if not isinstance(project_path, str) or not project_path.strip():
             raise ValueError("project_path must be a non-empty string.")
 
+        workspace = Path(WORKSPACE).resolve()
         path = Path(project_path)
 
         if not path.is_absolute():
-            path = Path(WORKSPACE) / path
+            path = workspace / path
 
-        return path.resolve()
+        resolved = path.resolve()
+
+        try:
+            resolved.relative_to(workspace)
+        except ValueError as exc:
+            raise ValueError(
+                "project_path must resolve inside the configured workspace."
+            ) from exc
+
+        return resolved
 
     @staticmethod
     def _task_kind(task: str) -> str:
@@ -62,15 +73,8 @@ class TaskVerifier:
 
     @staticmethod
     def _read_only(tool: Mapping[str, Any]) -> bool:
-        annotations = tool.get("annotations")
-
-        if not isinstance(annotations, Mapping):
-            return False
-
-        return (
-            annotations.get("readOnlyHint") is True
-            and annotations.get("destructiveHint") is False
-        )
+        """Trust only the local read-only tool inventory."""
+        return is_read_only_tool(tool.get("name"))
 
     @staticmethod
     def _extract_payload(result: Any) -> Any:
@@ -149,18 +153,41 @@ class TaskVerifier:
         self,
         task: str,
         project_path: str,
-        acceptance_criteria: Mapping[str, Any] | None = None,
+        acceptance_criteria: tuple[str, ...] | list[str] | None = None,
         animation_name: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task must be a non-empty string.")
 
-        if acceptance_criteria is not None and not isinstance(
-            acceptance_criteria, Mapping
+        if acceptance_criteria is None:
+            criteria = ()
+        elif isinstance(acceptance_criteria, (tuple, list)) and all(
+            isinstance(item, str) and item.strip()
+            for item in acceptance_criteria
         ):
-            raise TypeError("acceptance_criteria must be a mapping.")
+            criteria = tuple(item.strip() for item in acceptance_criteria)
+        else:
+            raise TypeError(
+                'acceptance_criteria must be a list or tuple of non-empty strings.'
+            )
 
         result = self._make_result()
+        result['acceptance_criteria'] = []
+        for index, criterion in enumerate(criteria, start=1):
+            result['acceptance_criteria'].append({
+                'criterion': criterion,
+                'status': 'needs_review',
+            })
+            self._record(
+                result,
+                f'acceptance_criterion_{index}',
+                'unknown',
+                f'验收条件尚未自动验证：{criterion}',
+            )
+        if criteria:
+            result['warnings'].append(
+                'Task-level acceptance criteria were recorded but remain unverified.'
+            )
 
         try:
             path = self._resolve_path(project_path)
@@ -255,14 +282,14 @@ class TaskVerifier:
 
                 if not self._read_only(tool):
                     result["warnings"].append(
-                        f"拒绝调用非只读或缺少只读标记的工具：{name}"
+                        f"拒绝调用本地权限名单之外的验收工具：{name}"
                     )
                     required_evidence_complete = False
                     self._record(
                         result,
                         name,
                         "skipped",
-                        "工具没有明确的 readOnlyHint=True 标记。",
+                        "工具不在本地可信只读工具名单中。",
                     )
                     continue
 
@@ -324,7 +351,14 @@ class TaskVerifier:
                 if not isinstance(arguments, dict):
                     raise TypeError("Tool arguments must be a dict.")
 
-                raw = await self.runtime.call_tool(name, arguments)
+                if isinstance(self.runtime, MCPRuntime):
+                    raw = await self.runtime.call_tool(
+                        name,
+                        arguments,
+                        expected_schema=schema,
+                    )
+                else:
+                    raw = await self.runtime.call_tool(name, arguments)
 
                 if isinstance(raw, Mapping) and raw.get("isError") is True:
                     raise RuntimeError("MCP returned isError=True.")
@@ -383,8 +417,8 @@ class TaskVerifier:
                     self._record(
                         result,
                         name,
-                        "passed",
-                        "已取得项目结构检查证据。",
+                        "unknown",
+                        "已取得项目结构检查数据；这只证明证据已检索，不代表任务验收条件通过。",
                         payload,
                     )
 
@@ -392,8 +426,8 @@ class TaskVerifier:
                     self._record(
                         result,
                         name,
-                        "passed",
-                        "已取得只读工具返回的检查证据。",
+                        "unknown",
+                        "已取得只读工具返回的数据；这只证明证据已检索，不代表任务验收条件通过。",
                         payload,
                     )
 
@@ -421,4 +455,6 @@ class TaskVerifier:
         else:
             result["status"] = "needs_review"
 
+        if criteria and result['status'] == 'passed':
+            result['status'] = 'needs_review'
         return result

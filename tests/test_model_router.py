@@ -280,3 +280,95 @@ def test_provider_error_retry_policy():
         model_id=MODEL_ID,
         retryable=True,
     ).retryable is True
+
+@pytest.mark.asyncio
+async def test_all_retryable_endpoints_error_is_marked_retryable():
+    primary_error = ConnectionError("Primary offline")
+    fallback_error = TimeoutError("Fallback timed out")
+    primary = FakeClient(error=primary_error)
+    fallback = FakeClient(error=fallback_error)
+
+    router = ModelRouter(
+        endpoint("primary", primary),
+        [endpoint("fallback", fallback)],
+    )
+
+    with pytest.raises(ModelRouterError) as exc_info:
+        await router.complete(request())
+
+    error = exc_info.value
+    assert error.retryable is True
+    assert error.cause is fallback_error
+    assert len(error.attempts) == 2
+    assert primary.calls == 1
+    assert fallback.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_provider_error_exposes_structured_cause():
+    provider_error = ModelProviderError(
+        "Unauthorized",
+        provider="primary",
+        model_id=MODEL_ID,
+        status_code=401,
+    )
+    primary = FakeClient(error=provider_error)
+    fallback = FakeClient()
+
+    router = ModelRouter(
+        endpoint("primary", primary),
+        [endpoint("fallback", fallback)],
+    )
+
+    with pytest.raises(ModelRouterError) as exc_info:
+        await router.complete(request())
+
+    error = exc_info.value
+    assert error.retryable is False
+    assert error.cause is provider_error
+    assert len(error.attempts) == 1
+    assert fallback.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_provider_identity_mismatch_is_not_retryable():
+    provider_error = ModelProviderError(
+        "Wrong model identity",
+        provider="another-provider",
+        model_id=MODEL_ID,
+        status_code=503,
+    )
+    primary = FakeClient(error=provider_error)
+    fallback = FakeClient()
+
+    router = ModelRouter(
+        endpoint("primary", primary),
+        [endpoint("fallback", fallback)],
+    )
+
+    with pytest.raises(ModelRouterError) as exc_info:
+        await router.complete(request())
+
+    error = exc_info.value
+    assert error.retryable is False
+    assert error.cause is provider_error
+    assert error.attempts == ()
+    assert fallback.calls == 0
+
+
+def test_model_router_error_defaults_to_non_retryable():
+    error = ModelRouterError("Routing failed", ["attempt"])
+    assert error.retryable is False
+    assert error.cause is None
+    assert error.attempts == ("attempt",)
+    assert str(error) == "Routing failed"
+
+
+def test_model_router_error_rejects_invalid_retryable_value():
+    with pytest.raises(TypeError, match="retryable must be bool"):
+        ModelRouterError("Invalid", retryable=1)
+
+
+def test_model_router_error_rejects_invalid_cause():
+    with pytest.raises(TypeError, match="cause must be an exception"):
+        ModelRouterError("Invalid", cause="not an exception")

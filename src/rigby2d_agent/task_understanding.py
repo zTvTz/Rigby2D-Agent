@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .llm_client import LLMClient, LLMMessage, LLMRequest, LLMResponse
+from .model_escalation_flow import complete_with_model_escalation
 
 
 TASK_DEFINITION_SCHEMA_VERSION = "1.0"
@@ -78,6 +83,33 @@ class TaskDefinition:
             "clarification_required": self.clarification_required,
             "clarification_questions": list(self.clarification_questions),
         }
+
+    @classmethod
+    def from_dict(cls, value: Any) -> "TaskDefinition":
+        """Strictly reconstruct a previously validated task definition."""
+        if not isinstance(value, dict):
+            raise TaskUnderstandingError(
+                "Task definition must be a JSON object."
+            )
+
+        expected = set(_REQUIRED_FIELDS) | {"original_request"}
+        actual = set(value)
+        if actual != expected:
+            raise TaskUnderstandingError(
+                "Task definition fields mismatch; "
+                f"missing={sorted(expected - actual)}, "
+                f"unknown={sorted(actual - expected)}"
+            )
+
+        original_request = _require_string(
+            value["original_request"], "original_request"
+        )
+        payload = {
+            key: item
+            for key, item in value.items()
+            if key != "original_request"
+        }
+        return _build_task_definition(payload, original_request)
 
 
 _SYSTEM_PROMPT = """
@@ -315,6 +347,53 @@ def _build_task_definition(
     )
 
 
+def _write_parse_failure_diagnostic(content: str, response: Any):
+    """Save raw model output only when diagnostic capture is enabled."""
+    diagnostic_dir = os.environ.get(
+        "RIGBY_TASK_UNDERSTANDING_DIAGNOSTIC_DIR"
+    )
+    if not diagnostic_dir:
+        return None
+
+    try:
+        directory = Path(diagnostic_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now(timezone.utc).strftime(
+            "%Y%m%dT%H%M%S%fZ"
+        )
+        path = directory / (
+            f"task-understanding-parse-failure-{timestamp}-{uuid4().hex}.json"
+        )
+
+        usage = response.usage
+        if usage is not None:
+            try:
+                usage = dict(usage)
+            except (TypeError, ValueError):
+                usage = str(usage)
+
+        payload = {
+            "schema_version": "1.0",
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "finish_reason": response.finish_reason,
+            "usage": usage,
+            "content_length": len(content),
+            "content": content,
+        }
+
+        # Use the platform default newline handling.
+        # No explicit newline argument is needed.
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2, default=str)
+            stream.write(chr(10))
+
+        return str(path)
+
+    except Exception as exc:
+        return f"diagnostic_write_failed:{type(exc).__name__}:{exc}"
+
+
 class TaskUnderstanding:
     """Use an LLM to interpret a request without executing any tools."""
 
@@ -347,7 +426,10 @@ class TaskUnderstanding:
         self.temperature = float(temperature)
         self.max_output_tokens = max_output_tokens
 
-    async def understand(self, task: str) -> TaskDefinition:
+    async def understand(
+        self, task: str, *, escalation_session=None,
+        task_id: str | None = None,
+    ) -> TaskDefinition:
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task must be a non-empty string")
 
@@ -366,10 +448,16 @@ class TaskUnderstanding:
             ),
             temperature=self.temperature,
             max_output_tokens=self.max_output_tokens,
+            response_format={"type": "json_object"},
         )
 
         try:
-            response = await self.llm_client.complete(request)
+            response = await complete_with_model_escalation(
+                self.llm_client, request,
+                session=escalation_session,
+                phase="task_understanding",
+                task_id=task_id,
+            )
         except Exception as exc:
             raise TaskUnderstandingError(
                 f"LLM task-understanding request failed: {exc}"
@@ -405,8 +493,10 @@ class TaskUnderstanding:
                 parse_constant=_reject_nonstandard_constant,
             )
         except (json.JSONDecodeError, ValueError) as exc:
-            raise TaskUnderstandingError(
-                f"LLM response is not strict valid JSON: {exc}"
-            ) from exc
+            diagnostic = _write_parse_failure_diagnostic(content, response)
+            message = f"LLM response is not strict valid JSON: {exc}"
+            if diagnostic:
+                message += f" [diagnostic: {diagnostic}]"
+            raise TaskUnderstandingError(message) from exc
 
         return _build_task_definition(payload, original_request)

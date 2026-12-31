@@ -1,0 +1,549 @@
+"""Multi-round execution loop for Rigby2D MCP tools."""
+
+import json
+import inspect
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from rigby2d_agent.llm_client import (
+    LLMMessage,
+    LLMRequest,
+    LLMResponse,
+    ToolSpec,
+)
+from rigby2d_agent.mcp_runtime import MCPRuntime, MCPRuntimeError
+from rigby2d_agent.tool_validator import (
+    ToolValidationError,
+    ToolValidator,
+)
+from .model_escalation import (MODEL_ESCALATION_TOOL_NAME, ModelEscalationRequest, model_escalation_tool_spec)
+from .model_escalation_session import ModelEscalationSession
+
+
+class ToolExecutionError(Exception):
+    """Raised when the execution loop receives an invalid response."""
+
+
+class ToolPermissionError(ToolExecutionError):
+    """Raised when a tool is blocked by the execution permission policy."""
+
+
+@dataclass(frozen=True, slots=True)
+class ToolExecutionResult:
+    """Final state of one execution-loop run."""
+
+    status: str
+    final_message: str | None
+    messages: tuple[LLMMessage, ...]
+    rounds: int
+    tool_calls: int
+    tool_calls_succeeded: int
+    tool_calls_failed: int
+    finish_reason: str | None = None
+
+    @property
+    def acceptance_required(self) -> bool:
+        """Task-level verification is performed by a separate component."""
+        return self.status == "model_completed"
+
+
+class ToolExecutionLoop:
+    """Run model responses and authorized MCP tools in sequential rounds."""
+
+    def __init__(
+        self,
+        llm_client,
+        mcp_runtime,
+        retrieval: Mapping[str, Any],
+        *,
+        max_rounds: int = 8,
+        max_tool_calls: int = 32,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        allow_project_edits: bool = False,
+        allow_destructive_actions: bool = False,
+        event_callback: Callable[..., Any] | None = None,
+        escalation_session: ModelEscalationSession | None = None,
+        task_id: str | None = None,
+        escalation_before_accept: Callable[[ModelEscalationRequest, str], None] | None = None,
+    ):
+        if not callable(getattr(llm_client, "complete", None)):
+            raise TypeError("llm_client must implement complete().")
+
+        if not callable(getattr(mcp_runtime, "call_tool", None)):
+            raise TypeError("mcp_runtime must implement call_tool().")
+
+        if not callable(getattr(mcp_runtime, "get_tool", None)):
+            raise TypeError("mcp_runtime must implement get_tool().")
+
+        if not isinstance(allow_project_edits, bool):
+            raise TypeError("allow_project_edits must be a bool.")
+
+        if not isinstance(allow_destructive_actions, bool):
+            raise TypeError("allow_destructive_actions must be a bool.")
+
+        if isinstance(max_rounds, bool) or not isinstance(max_rounds, int):
+            raise TypeError("max_rounds must be an integer.")
+
+        if isinstance(max_tool_calls, bool) or not isinstance(max_tool_calls, int):
+            raise TypeError("max_tool_calls must be an integer.")
+
+        if max_rounds <= 0:
+            raise ValueError("max_rounds must be positive.")
+
+        if max_tool_calls <= 0:
+            raise ValueError("max_tool_calls must be positive.")
+
+        self.llm_client = llm_client
+        self.mcp_runtime = mcp_runtime
+        self.validator = ToolValidator(retrieval)
+
+        self.max_rounds = max_rounds
+        self.max_tool_calls = max_tool_calls
+        self.temperature = temperature
+        self.max_output_tokens = max_output_tokens
+        self.allow_project_edits = allow_project_edits
+        self.allow_destructive_actions = allow_destructive_actions
+        if event_callback is not None and not callable(event_callback):
+            raise TypeError("event_callback must be callable.")
+        self.event_callback = event_callback
+        if escalation_session is not None and not (callable(getattr(escalation_session, 'complete', None)) and callable(getattr(escalation_session, 'request_escalation', None)) and isinstance(getattr(escalation_session, 'escalated', None), bool)):
+            raise TypeError('escalation_session must be a ModelEscalationSession or None.')
+        if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
+            raise ValueError('task_id must be a non-empty string or None.')
+        if escalation_before_accept is not None and not callable(escalation_before_accept):
+            raise TypeError("escalation_before_accept must be callable or None.")
+        self.escalation_session = escalation_session
+        self.task_id = task_id
+        self.escalation_before_accept = escalation_before_accept
+
+        self.tools = tuple(
+            ToolSpec(
+                name=item["name"],
+                description=item.get("description", ""),
+                input_schema=item["inputSchema"],
+            )
+            for item in retrieval["selected"]
+        )
+        self._schemas_by_name = {
+            item.name: item.input_schema for item in self.tools
+        }
+
+    @staticmethod
+    def _permission_allowed(
+        tool: Mapping[str, Any],
+        *,
+        allow_project_edits: bool,
+        allow_destructive_actions: bool,
+    ) -> bool:
+        "Fail closed unless runtime annotations prove permission."
+        annotations = tool.get("annotations")
+        if not isinstance(annotations, Mapping):
+            return False
+
+        read_only = annotations.get("readOnlyHint")
+        destructive = annotations.get("destructiveHint")
+        if not isinstance(read_only, bool) or not isinstance(destructive, bool):
+            return False
+        if read_only:
+            return destructive is False
+        if destructive:
+            return allow_project_edits and allow_destructive_actions
+        return allow_project_edits
+
+    @staticmethod
+    def _fingerprint(tool_name: str, arguments: Any) -> str:
+        """Build a stable key for detecting repeated failed calls."""
+        try:
+            encoded = json.dumps(
+                arguments,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            encoded = repr(arguments)
+
+        return f"{tool_name}:{encoded}"
+
+    @staticmethod
+    def _serialize(value: Any) -> str:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            default=str,
+            separators=(",", ":"),
+        )
+
+    @staticmethod
+    def _tool_message(tool_call, payload: Mapping[str, Any]) -> LLMMessage:
+        return LLMMessage(
+            role="tool",
+            name=tool_call.name,
+            tool_call_id=tool_call.id,
+            content=ToolExecutionLoop._serialize(payload),
+        )
+
+    @staticmethod
+    def _error_payload(
+        error_type: str,
+        message: str,
+        *,
+        repeated: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error_type": error_type,
+            "message": message,
+            "repeated_failure_blocked": repeated,
+        }
+
+    def _result(
+        self,
+        status: str,
+        messages: list[LLMMessage],
+        rounds: int,
+        calls: int,
+        succeeded: int,
+        failed: int,
+        final_message: str | None = None,
+        finish_reason: str | None = None,
+    ) -> ToolExecutionResult:
+        return ToolExecutionResult(
+            status=status,
+            final_message=final_message,
+            messages=tuple(messages),
+            rounds=rounds,
+            tool_calls=calls,
+            tool_calls_succeeded=succeeded,
+            tool_calls_failed=failed,
+            finish_reason=finish_reason,
+        )
+
+    async def _emit_event(self, event: str, tool_call) -> None:
+        if self.event_callback is None:
+            return
+
+        result = self.event_callback(event, tool_call)
+        if inspect.isawaitable(result):
+            await result
+
+    async def run(
+        self,
+        task: str,
+        system_prompt: str,
+    ) -> ToolExecutionResult:
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError("task must be a non-empty string.")
+
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            raise ValueError("system_prompt must be a non-empty string.")
+
+        messages = [
+            LLMMessage(role="system", content=system_prompt),
+            LLMMessage(role="user", content=task),
+        ]
+
+        rounds = 0
+        calls = 0
+        succeeded = 0
+        failed = 0
+
+        seen_ids = set()
+        failed_fingerprints = set()
+        escalation_attempted = False
+
+        for _ in range(self.max_rounds):
+            request_tools = self.tools
+            if (self.escalation_session is not None
+                    and not escalation_attempted
+                    and not self.escalation_session.escalated):
+                request_tools = self.tools + (model_escalation_tool_spec(),)
+            request = LLMRequest(
+                messages=tuple(messages),
+                tools=request_tools,
+                temperature=self.temperature,
+                max_output_tokens=self.max_output_tokens,
+            )
+
+            if self.escalation_session is None:
+                response = await self.llm_client.complete(request)
+            else:
+                response = await self.escalation_session.complete(request)
+            rounds += 1
+
+            if not isinstance(response, LLMResponse):
+                raise ToolExecutionError(
+                    "LLM client must return an LLMResponse."
+                )
+
+            assistant_message = response.message
+
+            if assistant_message.role != "assistant":
+                raise ToolExecutionError(
+                    "LLM response must contain an assistant message."
+                )
+
+            messages.append(assistant_message)
+
+            tool_calls = assistant_message.tool_calls
+
+            if not tool_calls:
+                if response.finish_reason == "length":
+                    return self._result(
+                        "incomplete",
+                        messages,
+                        rounds,
+                        calls,
+                        succeeded,
+                        failed,
+                        assistant_message.content,
+                        response.finish_reason,
+                    )
+
+                return self._result(
+                    "model_completed",
+                    messages,
+                    rounds,
+                    calls,
+                    succeeded,
+                    failed,
+                    assistant_message.content,
+                    response.finish_reason,
+                )
+
+            current_ids = set()
+
+            for tool_call in tool_calls:
+                if tool_call.id in seen_ids or tool_call.id in current_ids:
+                    raise ToolExecutionError(
+                        f"Duplicate tool call ID: {tool_call.id}"
+                    )
+                current_ids.add(tool_call.id)
+
+            seen_ids.update(current_ids)
+
+            escalation_calls = [
+                item for item in tool_calls
+                if item.name == MODEL_ESCALATION_TOOL_NAME
+            ]
+            if escalation_calls:
+                if self.escalation_session is None:
+                    raise ToolExecutionError(
+                        'Model escalation is unavailable without a task session.'
+                    )
+                if len(tool_calls) != 1:
+                    raise ToolExecutionError(
+                        'Escalation must be the only call in its response batch.'
+                    )
+                if escalation_attempted:
+                    raise ToolExecutionError(
+                        'Only one escalation request is allowed per execution loop.'
+                    )
+                escalation_call = escalation_calls[0]
+                try:
+                    escalation_request = ModelEscalationRequest.from_tool_call(
+                        escalation_call
+                    )
+                    escalation_options = {
+                        'phase': 'execution',
+                        'task_id': self.task_id,
+                    }
+                    if self.escalation_before_accept is not None:
+                        escalation_options['before_accept'] = self.escalation_before_accept
+                    accepted = self.escalation_session.request_escalation(
+                        escalation_request,
+                        **escalation_options,
+                    )
+                except Exception as exc:
+                    raise ToolExecutionError(
+                        f'Invalid model escalation request: {type(exc).__name__}: {exc}'
+                    ) from exc
+                messages.append(
+                    self._tool_message(
+                        escalation_call,
+                        {
+                            'ok': bool(accepted),
+                            'status': 'accepted' if accepted else 'rejected',
+                            'continue': True,
+                        },
+                    )
+                )
+                escalation_attempted = True
+                continue
+
+            for index, tool_call in enumerate(tool_calls):
+                if calls >= self.max_tool_calls:
+                    for remaining in tool_calls[index:]:
+                        messages.append(
+                            self._tool_message(
+                                remaining,
+                                self._error_payload(
+                                    "tool_call_limit",
+                                    "Maximum tool call count reached. "
+                                    "This call was not executed.",
+                                ),
+                            )
+                        )
+
+                    return self._result(
+                        "max_tool_calls",
+                        messages,
+                        rounds,
+                        calls,
+                        succeeded,
+                        failed,
+                    )
+
+                calls += 1
+                await self._emit_event("started", tool_call)
+                fingerprint = self._fingerprint(
+                    tool_call.name,
+                    tool_call.arguments,
+                )
+
+                if fingerprint in failed_fingerprints:
+                    failed += 1
+                    await self._emit_event("failed", tool_call)
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload(
+                                "repeated_failure",
+                                "The same tool and arguments have already "
+                                "failed. Repeating this call is blocked. "
+                                "Change the arguments or choose another "
+                                "recovery strategy.",
+                                repeated=True,
+                            ),
+                        )
+                    )
+                    continue
+
+                try:
+                    self.validator.validate_call(tool_call)
+
+                    # Use the authoritative current runtime definition.
+                    try:
+                        runtime_tool = self.mcp_runtime.get_tool(tool_call.name)
+                    except Exception as exc:
+                        raise ToolPermissionError(
+                            f"Unable to verify permissions for {tool_call.name!r}: "
+                            f"{type(exc).__name__}: {exc}"
+                        ) from exc
+
+                    if not isinstance(runtime_tool, Mapping):
+                        raise ToolPermissionError("Runtime tool definition is not a mapping.")
+                    if runtime_tool.get("name") != tool_call.name:
+                        raise ToolPermissionError("Runtime tool definition name mismatch.")
+
+                    expected_schema = self._schemas_by_name.get(tool_call.name)
+                    runtime_schema = runtime_tool.get("inputSchema")
+                    if runtime_schema is not None and runtime_schema != expected_schema:
+                        raise ToolExecutionError(
+                            f"Runtime schema drift detected for {tool_call.name!r}; "
+                            "tool execution was blocked."
+                        )
+
+                    if not self._permission_allowed(
+                        runtime_tool,
+                        allow_project_edits=self.allow_project_edits,
+                        allow_destructive_actions=self.allow_destructive_actions,
+                    ):
+                        raise ToolPermissionError(
+                            f"Permission denied for tool {tool_call.name!r}: "
+                            "missing or insufficient MCP annotations/permissions."
+                        )
+
+                    if isinstance(self.mcp_runtime, MCPRuntime):
+                        result = await self.mcp_runtime.call_tool(
+                            tool_call.name,
+                            dict(tool_call.arguments),
+                            expected_schema=expected_schema,
+                        )
+                    else:
+                        result = await self.mcp_runtime.call_tool(
+                            tool_call.name,
+                            dict(tool_call.arguments),
+                        )
+
+                    if not isinstance(result, Mapping):
+                        raise ToolExecutionError(
+                            "MCP call_tool() must return a mapping."
+                        )
+
+                    if result.get("isError"):
+                        raise MCPRuntimeError(
+                            self._serialize(result)
+                        )
+
+                    payload = {
+                        "ok": True,
+                        "result": result,
+                    }
+
+                    messages.append(
+                        self._tool_message(tool_call, payload)
+                    )
+                    succeeded += 1
+
+                except ToolPermissionError as exc:
+                    failed_fingerprints.add(fingerprint)
+                    failed += 1
+                    await self._emit_event("failed", tool_call)
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload("permission_denied", str(exc)),
+                        )
+                    )
+
+                except ToolValidationError as exc:
+                    failed_fingerprints.add(fingerprint)
+                    failed += 1
+                    await self._emit_event("failed", tool_call)
+
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload(
+                                "validation_error",
+                                str(exc),
+                            ),
+                        )
+                    )
+
+                except Exception as exc:
+                    failed_fingerprints.add(fingerprint)
+                    failed += 1
+                    await self._emit_event("failed", tool_call)
+
+                    error_type = (
+                        "mcp_error"
+                        if isinstance(exc, MCPRuntimeError)
+                        else "execution_error"
+                    )
+
+                    messages.append(
+                        self._tool_message(
+                            tool_call,
+                            self._error_payload(
+                                error_type,
+                                f"{type(exc).__name__}: {exc}",
+                            ),
+                        )
+                    )
+
+                else:
+                    await self._emit_event("succeeded", tool_call)
+
+        return self._result(
+            "max_rounds",
+            messages,
+            rounds,
+            calls,
+            succeeded,
+            failed,
+        )

@@ -125,6 +125,9 @@ class OpenAICompatibleClient:
         if request.max_output_tokens is not None:
             payload["max_tokens"] = request.max_output_tokens
 
+        if request.response_format is not None:
+            payload["response_format"] = dict(request.response_format)
+
         return payload
 
     def _provider_error(

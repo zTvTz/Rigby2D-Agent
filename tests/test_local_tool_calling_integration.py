@@ -21,6 +21,7 @@ class FakeMCP:
     def get_tool(self, name):
         return {
             "name": name,
+            "inputSchema": make_retrieval()["selected"][0]["inputSchema"],
             "annotations": READ_ONLY,
         }
 

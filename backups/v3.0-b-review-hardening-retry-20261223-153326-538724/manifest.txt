@@ -1,0 +1,5 @@
+V3.0-B review hardening retry
+Timestamp: 20261223-153326-538724
+Rollback rule: restore only the two listed files.
+src\rigby2d_agent\model_tier_coordinator.py SHA256=01d46480a14de7300f558ff7e576ab94307a6a99e3fc3be42426edc74dff1584
+tests\test_model_tier_coordinator.py SHA256=0e56049edd9e175c31633d8dcb8d4e51142846c6bdc1912f174567d0be5aee2b

@@ -1,0 +1,10 @@
+{
+  "target": "D:\\AIProjects\\Rigby2D-Agent\\tests\\test_model_escalation_integration.py",
+  "target_existed_before": false,
+  "required_source_sha256": {
+    "src\\rigby2d_agent\\model_tier_coordinator.py": "650b1bf07a001cda9f543ef146b598f61c7abb51a48b90597357974501480d5a",
+    "src\\rigby2d_agent\\model_escalation_session.py": "5eadbf9040524f6d12855845c34a504f950daee1706c2e0e6b3d39ccdfa72530",
+    "src\\rigby2d_agent\\tool_execution_loop.py": "78d9f5bf1a4edeac8c9cc364ab674c12f769e085358c9d428ccbb46c58de20e9"
+  },
+  "created_utc": "2026-12-25T06:23:25.845554+00:00"
+}

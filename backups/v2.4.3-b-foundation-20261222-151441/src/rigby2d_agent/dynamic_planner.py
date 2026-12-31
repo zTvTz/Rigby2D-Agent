@@ -1,0 +1,549 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from .llm_client import LLMClient, LLMMessage, LLMRequest, LLMResponse
+from .task_understanding import TaskDefinition
+
+
+class PlanningError(ValueError):
+    """Raised when a plan cannot be generated or validated."""
+
+
+@dataclass(frozen=True, slots=True)
+class PlanStep:
+    """One model-proposed unit of work."""
+
+    step_id: str
+    objective: str
+    depends_on: tuple[str, ...]
+    expected_outputs: tuple[str, ...]
+    verification_criteria: tuple[str, ...]
+    risk_notes: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_id": self.step_id,
+            "objective": self.objective,
+            "depends_on": list(self.depends_on),
+            "expected_outputs": list(self.expected_outputs),
+            "verification_criteria": list(self.verification_criteria),
+            "risk_notes": list(self.risk_notes),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionPlan:
+    """Validated plan. It does not grant tool or execution permissions."""
+
+    schema_version: str
+    task_goal: str
+    rationale: str
+    steps: tuple[PlanStep, ...]
+    replan_rationale: str
+    revision: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "task_goal": self.task_goal,
+            "rationale": self.rationale,
+            "steps": [item.to_dict() for item in self.steps],
+            "replan_rationale": self.replan_rationale,
+            "revision": self.revision,
+        }
+
+
+_SYSTEM_PROMPT = """
+You are the dynamic planning component of an autonomous software agent.
+
+Your task is to produce a structured plan for the supplied task definition.
+You must plan dynamically from the task. Do not assume a fixed workflow.
+
+You do not execute tasks, call tools, select MCP tool names, or grant
+permissions. A plan describes objectives only. It never authorizes execution.
+
+Return exactly one raw JSON object. Do not use Markdown or code fences.
+
+The object must contain exactly these fields:
+{
+  "schema_version": "1.0",
+  "task_goal": "The goal from the task definition",
+  "rationale": "Why this sequence is appropriate",
+  "steps": [
+    {
+      "step_id": "unique_lowercase_id",
+      "objective": "A concrete, actionable objective",
+      "depends_on": [],
+      "expected_outputs": ["Observable output"],
+      "verification_criteria": ["How the output will be checked"],
+      "risk_notes": []
+    }
+  ],
+  "replan_rationale": ""
+}
+
+Rules:
+- Use between 1 and 64 steps.
+- Every step must have a unique step_id.
+- step_id must start with a lowercase letter and contain only lowercase
+  letters, digits, underscores, or hyphens.
+- depends_on must refer to other step IDs in this same plan.
+- Do not create dependency cycles.
+- Do not make a step depend on itself.
+- Every step must have an objective, at least one expected output,
+  and at least one verification criterion.
+- risk_notes may be an empty array.
+- Keep steps specific enough to be independently executed and verified.
+- Do not include tool names, API calls, permission settings, or credentials.
+- Do not claim that a step has already been executed.
+- Preserve the task's explicit constraints and acceptance criteria.
+- Do not silently broaden the task scope.
+- For an initial plan, replan_rationale must be an empty string.
+- For a revised plan, explain what changed and why in replan_rationale.
+"""
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"Non-standard JSON constant: {value}")
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _parse_json(content: str) -> Mapping[str, Any]:
+    if not isinstance(content, str) or not content.strip():
+        raise PlanningError("Model returned empty plan content")
+
+    try:
+        value = json.loads(
+            content,
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise PlanningError(f"Invalid plan JSON: {exc}") from exc
+
+    if not isinstance(value, dict):
+        raise PlanningError("Plan JSON root must be an object")
+
+    return value
+
+
+def _require_exact_keys(
+    value: Mapping[str, Any],
+    expected: set[str],
+    context: str,
+) -> None:
+    actual = set(value)
+    missing = expected - actual
+    unknown = actual - expected
+    if missing or unknown:
+        raise PlanningError(
+            f"{context} fields mismatch; "
+            f"missing={sorted(missing)}, unknown={sorted(unknown)}"
+        )
+
+
+def _require_text(
+    value: Any,
+    field: str,
+    *,
+    allow_empty: bool = False,
+    max_length: int = 4000,
+) -> str:
+    if not isinstance(value, str):
+        raise PlanningError(f"{field} must be a string")
+    if len(value) > max_length:
+        raise PlanningError(f"{field} exceeds {max_length} characters")
+    if not allow_empty and not value.strip():
+        raise PlanningError(f"{field} must not be empty")
+    return value.strip()
+
+
+def _require_string_list(
+    value: Any,
+    field: str,
+    *,
+    allow_empty: bool = False,
+    max_items: int = 64,
+) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise PlanningError(f"{field} must be an array")
+    if len(value) > max_items:
+        raise PlanningError(f"{field} contains too many items")
+    if not allow_empty and not value:
+        raise PlanningError(f"{field} must contain at least one item")
+
+    result: list[str] = []
+    for index, item in enumerate(value):
+        text = _require_text(
+            item,
+            f"{field}[{index}]",
+            max_length=2000,
+        )
+        if text in result:
+            raise PlanningError(f"{field} contains duplicate entries")
+        result.append(text)
+
+    return tuple(result)
+
+
+def _validate_dag(steps: tuple[PlanStep, ...]) -> None:
+    by_id = {item.step_id: item for item in steps}
+
+    if len(by_id) != len(steps):
+        raise PlanningError("step_id values must be unique")
+
+    for item in steps:
+        if item.step_id in item.depends_on:
+            raise PlanningError(
+                f"Step {item.step_id} cannot depend on itself"
+            )
+        for dependency in item.depends_on:
+            if dependency not in by_id:
+                raise PlanningError(
+                    f"Step {item.step_id} references unknown dependency "
+                    f"{dependency}"
+                )
+
+    # Kahn's algorithm: reject cycles without requiring the model to
+    # return steps in topological order.
+    remaining = {
+        item.step_id: set(item.depends_on)
+        for item in steps
+    }
+    completed: set[str] = set()
+
+    while True:
+        ready = [
+            step_id
+            for step_id, dependencies in remaining.items()
+            if step_id not in completed and dependencies <= completed
+        ]
+        if not ready:
+            break
+        completed.update(ready)
+
+    if len(completed) != len(steps):
+        cyclic = sorted(set(remaining) - completed)
+        raise PlanningError(
+            f"Plan contains a dependency cycle involving: {cyclic}"
+        )
+
+
+def _validate_plan(
+    payload: Mapping[str, Any],
+    *,
+    revision: int,
+    expected_goal: str,
+    is_replan: bool,
+) -> ExecutionPlan:
+    _require_exact_keys(
+        payload,
+        {
+            "schema_version",
+            "task_goal",
+            "rationale",
+            "steps",
+            "replan_rationale",
+        },
+        "Plan",
+    )
+
+    schema_version = _require_text(
+        payload["schema_version"], "schema_version"
+    )
+    if schema_version != "1.0":
+        raise PlanningError(
+            f"Unsupported plan schema_version: {schema_version}"
+        )
+
+    task_goal = _require_text(payload["task_goal"], "task_goal")
+    if task_goal != expected_goal:
+        raise PlanningError(
+            "Model plan task_goal does not match the task definition"
+        )
+
+    rationale = _require_text(payload["rationale"], "rationale")
+    replan_rationale = _require_text(
+        payload["replan_rationale"],
+        "replan_rationale",
+        allow_empty=not is_replan,
+    )
+
+    if not is_replan and replan_rationale:
+        raise PlanningError(
+            "Initial plan must have an empty replan_rationale"
+        )
+
+    raw_steps = payload["steps"]
+    if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 64:
+        raise PlanningError("steps must contain between 1 and 64 entries")
+
+    steps: list[PlanStep] = []
+    id_pattern = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+
+    for index, raw in enumerate(raw_steps):
+        context = f"steps[{index}]"
+        if not isinstance(raw, dict):
+            raise PlanningError(f"{context} must be an object")
+
+        _require_exact_keys(
+            raw,
+            {
+                "step_id",
+                "objective",
+                "depends_on",
+                "expected_outputs",
+                "verification_criteria",
+                "risk_notes",
+            },
+            context,
+        )
+
+        step_id = _require_text(raw["step_id"], f"{context}.step_id")
+        if not id_pattern.fullmatch(step_id):
+            raise PlanningError(
+                f"{context}.step_id has an invalid format"
+            )
+
+        objective = _require_text(
+            raw["objective"], f"{context}.objective"
+        )
+        depends_on = _require_string_list(
+            raw["depends_on"],
+            f"{context}.depends_on",
+            allow_empty=True,
+        )
+        expected_outputs = _require_string_list(
+            raw["expected_outputs"],
+            f"{context}.expected_outputs",
+        )
+        verification_criteria = _require_string_list(
+            raw["verification_criteria"],
+            f"{context}.verification_criteria",
+        )
+        risk_notes = _require_string_list(
+            raw["risk_notes"],
+            f"{context}.risk_notes",
+            allow_empty=True,
+        )
+
+        steps.append(
+            PlanStep(
+                step_id=step_id,
+                objective=objective,
+                depends_on=depends_on,
+                expected_outputs=expected_outputs,
+                verification_criteria=verification_criteria,
+                risk_notes=risk_notes,
+            )
+        )
+
+    frozen_steps = tuple(steps)
+    _validate_dag(frozen_steps)
+
+    return ExecutionPlan(
+        schema_version=schema_version,
+        task_goal=task_goal,
+        rationale=rationale,
+        steps=frozen_steps,
+        replan_rationale=replan_rationale,
+        revision=revision,
+    )
+
+
+class DynamicPlanner:
+    """Generate and revise task plans through the shared LLMClient."""
+
+    def __init__(
+        self,
+        llm_client: LLMClient,
+        *,
+        temperature: float = 0.1,
+        max_output_tokens: int = 2400,
+    ) -> None:
+        if not callable(getattr(llm_client, "complete", None)):
+            raise TypeError("llm_client must provide complete()")
+
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(temperature)
+            or temperature < 0
+        ):
+            raise ValueError(
+                "temperature must be a finite non-negative number"
+            )
+
+        if (
+            isinstance(max_output_tokens, bool)
+            or not isinstance(max_output_tokens, int)
+            or max_output_tokens <= 0
+        ):
+            raise ValueError(
+                "max_output_tokens must be a positive integer"
+            )
+
+        self.llm_client = llm_client
+        self.temperature = float(temperature)
+        self.max_output_tokens = max_output_tokens
+
+    @staticmethod
+    def _validate_task(task: TaskDefinition) -> None:
+        if not isinstance(task, TaskDefinition):
+            raise TypeError("task must be a TaskDefinition")
+        if task.clarification_required:
+            raise PlanningError(
+                "Task clarification is required before planning"
+            )
+
+    async def _request_plan(
+        self,
+        *,
+        user_content: str,
+        task: TaskDefinition,
+        revision: int,
+        is_replan: bool,
+    ) -> ExecutionPlan:
+        request = LLMRequest(
+            messages=(
+                LLMMessage(role="system", content=_SYSTEM_PROMPT),
+                LLMMessage(role="user", content=user_content),
+            ),
+            tools=(),
+            temperature=self.temperature,
+            max_output_tokens=self.max_output_tokens,
+        )
+
+        try:
+            response = await self.llm_client.complete(request)
+        except Exception as exc:
+            raise PlanningError(
+                f"LLM planning request failed: {exc}"
+            ) from exc
+
+        if not isinstance(response, LLMResponse):
+            raise PlanningError("LLM client returned an invalid response type")
+
+        if response.finish_reason == "length":
+            raise PlanningError(
+                "LLM plan response was truncated by the output token limit"
+            )
+
+        message = response.message
+        if message.role != "assistant":
+            raise PlanningError("LLM plan response must be an assistant message")
+
+        if message.tool_calls:
+            raise PlanningError(
+                "Planner must not return tool calls"
+            )
+
+        payload = _parse_json(message.content or "")
+        return _validate_plan(
+            payload,
+            revision=revision,
+            expected_goal=task.goal,
+            is_replan=is_replan,
+        )
+
+    async def plan(self, task: TaskDefinition) -> ExecutionPlan:
+        """Create an initial plan from a validated task definition."""
+        self._validate_task(task)
+
+        user_content = json.dumps(
+            {
+                "mode": "initial_plan",
+                "task_definition": task.to_dict(),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+        return await self._request_plan(
+            user_content=user_content,
+            task=task,
+            revision=1,
+            is_replan=False,
+        )
+
+    async def replan(
+        self,
+        task: TaskDefinition,
+        current_plan: ExecutionPlan,
+        execution_feedback: str,
+        *,
+        current_state: Mapping[str, Any] | None = None,
+    ) -> ExecutionPlan:
+        """Generate a revised plan using execution feedback and current state."""
+        self._validate_task(task)
+
+        if not isinstance(current_plan, ExecutionPlan):
+            raise TypeError("current_plan must be an ExecutionPlan")
+
+        if current_plan.task_goal != task.goal:
+            raise PlanningError(
+                "Current plan does not belong to this task goal"
+            )
+
+        feedback = _require_text(
+            execution_feedback,
+            "execution_feedback",
+            max_length=20000,
+        )
+
+        if current_state is not None:
+            if not isinstance(current_state, Mapping):
+                raise TypeError("current_state must be a mapping or None")
+            try:
+                state_json = json.dumps(
+                    dict(current_state),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise PlanningError(
+                    f"current_state must be JSON serializable: {exc}"
+                ) from exc
+            if len(state_json) > 30000:
+                raise PlanningError("current_state exceeds 30000 characters")
+
+        user_content = json.dumps(
+            {
+                "mode": "replan",
+                "task_definition": task.to_dict(),
+                "current_plan": current_plan.to_dict(),
+                "execution_feedback": feedback,
+                "current_state": (
+                    dict(current_state) if current_state is not None else {}
+                ),
+                "instructions": (
+                    "Revise only what is necessary. Preserve completed work "
+                    "where appropriate. Account for failures and new evidence. "
+                    "Explain the changes in replan_rationale."
+                ),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+        return await self._request_plan(
+            user_content=user_content,
+            task=task,
+            revision=current_plan.revision + 1,
+            is_replan=True,
+        )

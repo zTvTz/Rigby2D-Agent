@@ -1,0 +1,5 @@
+{
+  "src/rigby2d_agent/mcp_runtime.py": "e0be94cf049d328b943167bfcd31b55fe6dbef755266f52f7e933ed8605bd99a",
+  "src/rigby2d_agent/tool_execution_loop.py": "a682e0b0375cfa67d7583f27b6749e7000d1cb279587bd9a56f705ffaf34c106",
+  "tests/test_v41_runtime_contract.py": "a4bb87ae6699223853374527cb1c4516db8e5e7b53b427b2c0f03c04501d94bb"
+}

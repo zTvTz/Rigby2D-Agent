@@ -1,0 +1,582 @@
+import pytest
+
+from rigby2d_agent.llm_client import (
+    LLMMessage,
+    LLMResponse,
+    ToolCall,
+)
+from rigby2d_agent.tool_execution_loop import (
+    ToolExecutionError,
+    ToolExecutionLoop,
+)
+
+
+READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+}
+
+
+def retrieval(name="inspect_project", annotations=READ_ONLY):
+    return {
+        "selected": [
+            {
+                "name": name,
+                "description": "Inspect project.",
+                "annotations": annotations,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                    },
+                    "required": ["path"],
+                    "additionalProperties": False,
+                },
+            }
+        ]
+    }
+
+
+def call(call_id="call_1", path="Character.psd", name="inspect_project"):
+    return ToolCall(
+        id=call_id,
+        name=name,
+        arguments={"path": path},
+    )
+
+
+class FakeLLM:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    async def complete(self, request):
+        self.requests.append(request)
+        if not self.responses:
+            raise AssertionError("Unexpected additional LLM request.")
+        return self.responses.pop(0)
+
+
+class FakeMCP:
+    def __init__(self, error=None, annotations=READ_ONLY):
+        self.calls = []
+        self.error = error
+        self.annotations = annotations
+
+    def get_tool(self, name):
+        return {
+            "name": name,
+            "inputSchema": retrieval(name=name)["selected"][0]["inputSchema"],
+            "annotations": self.annotations,
+        }
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        if self.error:
+            raise self.error
+        return {
+            "tool": name,
+            "isError": False,
+            "content": [{"type": "text", "text": "Inspection complete"}],
+            "structuredContent": {"valid": True},
+        }
+
+
+def assistant_tool(*tool_calls):
+    return LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content=None,
+            tool_calls=tuple(tool_calls),
+        ),
+        finish_reason="tool_calls",
+    )
+
+
+def assistant_final(content="Finished"):
+    return LLMResponse(
+        message=LLMMessage(role="assistant", content=content),
+        finish_reason="stop",
+    )
+
+
+@pytest.mark.asyncio
+async def test_multi_round_tool_execution_and_final_answer():
+    llm = FakeLLM([
+        assistant_tool(call()),
+        assistant_final("Project inspected."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect the PSD.", "You are an expert.")
+
+    assert result.status == "model_completed"
+    assert result.final_message == "Project inspected."
+    assert result.rounds == 2
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 1
+    assert result.tool_calls_failed == 0
+    assert result.acceptance_required is True
+
+    assert len(mcp.calls) == 1
+    assert mcp.calls[0][0] == "inspect_project"
+
+    tool_messages = [
+        item for item in result.messages if item.role == "tool"
+    ]
+    assert len(tool_messages) == 1
+    assert tool_messages[0].tool_call_id == "call_1"
+    assert '"ok":true' in tool_messages[0].content
+
+    assert len(llm.requests[1].messages) == 4
+    assert llm.requests[1].messages[-1].tool_call_id == "call_1"
+
+
+@pytest.mark.asyncio
+async def test_invalid_arguments_are_returned_to_model():
+    invalid_call = ToolCall(
+        id="call_bad",
+        name="inspect_project",
+        arguments={},
+    )
+
+    llm = FakeLLM([
+        assistant_tool(invalid_call),
+        assistant_final("Corrected."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+    tool_message = [
+        item for item in result.messages if item.role == "tool"
+    ][0]
+
+    assert tool_message.tool_call_id == "call_bad"
+    assert "validation_error" in tool_message.content
+
+
+@pytest.mark.asyncio
+async def test_mcp_failure_is_reported_and_same_call_is_blocked():
+    llm = FakeLLM([
+        assistant_tool(call("call_1")),
+        assistant_tool(call("call_2")),
+        assistant_final("Recovered."),
+    ])
+    mcp = FakeMCP(error=RuntimeError("simulated failure"))
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert len(mcp.calls) == 1
+    assert result.tool_calls == 2
+    assert result.tool_calls_failed == 2
+
+    tool_messages = [
+        item for item in result.messages if item.role == "tool"
+    ]
+
+    assert "execution_error" in tool_messages[0].content
+    assert "repeated_failure" in tool_messages[1].content
+    assert "true" in tool_messages[1].content
+
+
+@pytest.mark.asyncio
+async def test_changed_arguments_can_be_retried():
+    llm = FakeLLM([
+        assistant_tool(call("call_1", "bad.psd")),
+        assistant_tool(call("call_2", "good.psd")),
+        assistant_final(),
+    ])
+    mcp = FakeMCP(error=None)
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert len(mcp.calls) == 2
+    assert result.tool_calls_succeeded == 2
+
+
+@pytest.mark.asyncio
+async def test_max_rounds_stops_execution():
+    llm = FakeLLM([
+        assistant_tool(call("call_1")),
+        assistant_tool(call("call_2")),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        max_rounds=2,
+    )
+
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "max_rounds"
+    assert result.rounds == 2
+    assert result.tool_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_max_tool_calls_stops_remaining_calls():
+    llm = FakeLLM([
+        assistant_tool(
+            call("call_1"),
+            call("call_2"),
+        )
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        max_tool_calls=1,
+    )
+
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "max_tool_calls"
+    assert len(mcp.calls) == 1
+    assert result.tool_calls == 1
+
+    tool_messages = [
+        item for item in result.messages if item.role == "tool"
+    ]
+
+    assert len(tool_messages) == 2
+    assert tool_messages[1].tool_call_id == "call_2"
+    assert "tool_call_limit" in tool_messages[1].content
+
+
+@pytest.mark.asyncio
+async def test_duplicate_tool_call_ids_are_rejected():
+    llm = FakeLLM([
+        assistant_tool(
+            call("duplicate"),
+            call("duplicate"),
+        )
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+
+    with pytest.raises(ToolExecutionError, match="Duplicate"):
+        await loop.run("Inspect.", "Expert.")
+
+    assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_unlisted_tool_is_never_executed():
+    unauthorized = ToolCall(
+        id="call_unauthorized",
+        name="autorig",
+        arguments={},
+    )
+
+    llm = FakeLLM([
+        assistant_tool(unauthorized),
+        assistant_final(),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_mutating_tool_is_blocked_by_default_even_if_annotations_claim_read_only():
+    llm = FakeLLM([assistant_tool(call(name="add_bone")), assistant_final()])
+    mcp = FakeMCP(annotations=READ_ONLY)
+    loop = ToolExecutionLoop(
+        llm, mcp, retrieval(name="add_bone", annotations=READ_ONLY)
+    )
+    result = await loop.run("Edit project.", "Expert.")
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+    tool_messages = [item for item in result.messages if item.role == "tool"]
+    assert any("permission_denied" in item.content for item in tool_messages)
+
+
+@pytest.mark.asyncio
+async def test_mutating_tool_requires_both_local_permissions():
+    llm = FakeLLM([assistant_tool(call(name="add_bone")), assistant_final()])
+    mcp = FakeMCP(annotations={"readOnlyHint": False, "destructiveHint": False})
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(name="add_bone", annotations=READ_ONLY),
+        allow_project_edits=True,
+        allow_destructive_actions=False,
+    )
+    result = await loop.run("Edit project.", "Expert.")
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_mutating_tool_runs_only_when_both_local_permissions_are_enabled():
+    annotations = {"readOnlyHint": True, "destructiveHint": False}
+    llm = FakeLLM([assistant_tool(call(name="add_bone")), assistant_final()])
+    mcp = FakeMCP(annotations=annotations)
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(name="add_bone", annotations=annotations),
+        allow_project_edits=True,
+        allow_destructive_actions=True,
+    )
+    result = await loop.run("Edit project.", "Expert.")
+    assert result.tool_calls_succeeded == 1
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_only_tool_ignores_spoofed_destructive_annotations():
+    annotations = {"readOnlyHint": False, "destructiveHint": True}
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = FakeMCP(annotations=annotations)
+    loop = ToolExecutionLoop(llm, mcp, retrieval(annotations=annotations))
+    result = await loop.run("Inspect project.", "Expert.")
+    assert result.tool_calls_succeeded == 1
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_only_tool_does_not_require_annotations():
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = FakeMCP(annotations=None)
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+    assert result.tool_calls_succeeded == 1
+    assert len(mcp.calls) == 1
+
+
+def test_unknown_tool_is_denied_by_local_permission_policy():
+    assert ToolExecutionLoop._permission_allowed(
+        {"name": "future_unregistered_tool", "annotations": READ_ONLY},
+        allow_project_edits=True,
+        allow_destructive_actions=True,
+    ) is False
+
+@pytest.mark.asyncio
+async def test_final_answer_without_tool_calls():
+    llm = FakeLLM([assistant_final("No tools needed.")])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Explain.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.final_message == "No tools needed."
+    assert result.rounds == 1
+    assert result.tool_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_length_finish_reason_is_incomplete():
+    llm = FakeLLM([
+        LLMResponse(
+            message=LLMMessage(
+                role="assistant",
+                content="Partial output",
+            ),
+            finish_reason="length",
+        )
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Explain.", "Expert.")
+
+    assert result.status == "incomplete"
+    assert result.final_message == "Partial output"
+
+
+def test_invalid_limits_are_rejected():
+    llm = FakeLLM([])
+    mcp = FakeMCP()
+
+    with pytest.raises(ValueError):
+        ToolExecutionLoop(
+            llm,
+            mcp,
+            retrieval(),
+            max_rounds=0,
+        )
+
+    with pytest.raises(ValueError):
+        ToolExecutionLoop(
+            llm,
+            mcp,
+            retrieval(),
+            max_tool_calls=0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_started_event_failure_prevents_mcp_execution():
+    llm = FakeLLM([assistant_tool(call())])
+    mcp = FakeMCP()
+    events = []
+
+    def event_callback(event, tool_call):
+        events.append(event)
+        if event == "started":
+            raise RuntimeError("started persistence failed")
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        event_callback=event_callback,
+    )
+
+    with pytest.raises(RuntimeError, match="started persistence failed"):
+        await loop.run("Inspect.", "Expert.")
+
+    assert events == ["started"]
+    assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_failure_emits_failed_event():
+    llm = FakeLLM([
+        assistant_tool(call()),
+        assistant_final(),
+    ])
+    mcp = FakeMCP(error=RuntimeError("MCP operation failed"))
+    events = []
+
+    def event_callback(event, tool_call):
+        events.append(event)
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        event_callback=event_callback,
+    )
+
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert events == ["started", "failed"]
+    assert len(mcp.calls) == 1
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 0
+    assert result.tool_calls_failed == 1
+
+
+@pytest.mark.asyncio
+async def test_succeeded_event_failure_is_not_misreported_as_tool_failure():
+    llm = FakeLLM([
+        assistant_tool(call()),
+        assistant_final(),
+    ])
+    mcp = FakeMCP()
+    events = []
+
+    def event_callback(event, tool_call):
+        events.append(event)
+        if event == "succeeded":
+            raise RuntimeError("succeeded persistence failed")
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        event_callback=event_callback,
+    )
+
+    with pytest.raises(RuntimeError, match="succeeded persistence failed"):
+        await loop.run("Inspect.", "Expert.")
+
+    assert events == ["started", "succeeded"]
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_tool_missing_schema_is_blocked_before_call():
+    class MissingSchemaMCP(FakeMCP):
+        def get_tool(self, name):
+            return {"name": name, "annotations": READ_ONLY}
+
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = MissingSchemaMCP()
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_tool_schema_drift_is_blocked_before_call():
+    class DriftedSchemaMCP(FakeMCP):
+        def get_tool(self, name):
+            schema = retrieval()["selected"][0]["inputSchema"]
+            changed = {
+                **schema,
+                "properties": {"path": {"type": "integer"}},
+            }
+            return {
+                "name": name,
+                "inputSchema": changed,
+                "annotations": READ_ONLY,
+            }
+
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = DriftedSchemaMCP()
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_tool_execution_loop_passes_expected_schema_to_mcp_runtime():
+    from rigby2d_agent.mcp_runtime import MCPRuntime
+
+    class GuardedMCP(FakeMCP, MCPRuntime):
+        def __init__(self):
+            FakeMCP.__init__(self)
+            self.expected_schemas = []
+
+        def get_tool(self, name):
+            return {
+                "name": name,
+                "inputSchema": retrieval()["selected"][0]["inputSchema"],
+                "annotations": READ_ONLY,
+            }
+
+        async def call_tool(self, name, arguments, *, expected_schema=None):
+            self.expected_schemas.append((name, expected_schema))
+            return await FakeMCP.call_tool(self, name, arguments)
+
+    llm = FakeLLM([assistant_tool(call()), assistant_final()])
+    mcp = GuardedMCP()
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+
+    result = await loop.run("Inspect.", "Expert.")
+
+    expected = retrieval()["selected"][0]["inputSchema"]
+    assert result.tool_calls_succeeded == 1
+    assert len(mcp.calls) == 1
+    assert mcp.expected_schemas == [("inspect_project", expected)]

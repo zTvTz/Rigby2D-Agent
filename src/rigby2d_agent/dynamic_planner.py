@@ -8,6 +8,7 @@ from typing import Any, Mapping
 
 from .llm_client import LLMClient, LLMMessage, LLMRequest, LLMResponse
 from .task_understanding import TaskDefinition
+from .model_escalation_flow import complete_with_model_escalation
 
 
 class PlanningError(ValueError):
@@ -56,6 +57,58 @@ class ExecutionPlan:
             "replan_rationale": self.replan_rationale,
             "revision": self.revision,
         }
+
+    @classmethod
+    def from_dict(
+        cls,
+        value: Any,
+        *,
+        expected_goal: str,
+    ) -> "ExecutionPlan":
+        """Strictly reconstruct and revalidate a persisted execution plan."""
+        if not isinstance(value, dict):
+            raise PlanningError("Persisted plan must be a JSON object.")
+
+        expected_fields = {
+            "schema_version",
+            "task_goal",
+            "rationale",
+            "steps",
+            "replan_rationale",
+            "revision",
+        }
+        actual_fields = set(value)
+        if actual_fields != expected_fields:
+            raise PlanningError(
+                "Persisted plan fields mismatch; "
+                f"missing={sorted(expected_fields - actual_fields)}, "
+                f"unknown={sorted(actual_fields - expected_fields)}"
+            )
+
+        revision = value["revision"]
+        if (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise PlanningError(
+                "Persisted plan revision must be a positive integer."
+            )
+
+        if not isinstance(expected_goal, str) or not expected_goal.strip():
+            raise PlanningError("expected_goal must be a non-empty string.")
+
+        payload = {
+            key: item
+            for key, item in value.items()
+            if key != "revision"
+        }
+        return _validate_plan(
+            payload,
+            revision=revision,
+            expected_goal=expected_goal,
+            is_replan=revision > 1,
+        )
 
 
 _SYSTEM_PROMPT = """
@@ -416,6 +469,8 @@ class DynamicPlanner:
         task: TaskDefinition,
         revision: int,
         is_replan: bool,
+        escalation_session=None,
+        task_id: str | None = None,
     ) -> ExecutionPlan:
         request = LLMRequest(
             messages=(
@@ -428,7 +483,12 @@ class DynamicPlanner:
         )
 
         try:
-            response = await self.llm_client.complete(request)
+            response = await complete_with_model_escalation(
+                self.llm_client, request,
+                session=escalation_session,
+                phase="planning",
+                task_id=task_id,
+            )
         except Exception as exc:
             raise PlanningError(
                 f"LLM planning request failed: {exc}"
@@ -459,7 +519,10 @@ class DynamicPlanner:
             is_replan=is_replan,
         )
 
-    async def plan(self, task: TaskDefinition) -> ExecutionPlan:
+    async def plan(
+        self, task: TaskDefinition, *, escalation_session=None,
+        task_id: str | None = None,
+    ) -> ExecutionPlan:
         """Create an initial plan from a validated task definition."""
         self._validate_task(task)
 
@@ -478,6 +541,8 @@ class DynamicPlanner:
             task=task,
             revision=1,
             is_replan=False,
+            escalation_session=escalation_session,
+            task_id=task_id,
         )
 
     async def replan(
@@ -487,6 +552,8 @@ class DynamicPlanner:
         execution_feedback: str,
         *,
         current_state: Mapping[str, Any] | None = None,
+        escalation_session=None,
+        task_id: str | None = None,
     ) -> ExecutionPlan:
         """Generate a revised plan using execution feedback and current state."""
         self._validate_task(task)
@@ -546,4 +613,6 @@ class DynamicPlanner:
             task=task,
             revision=current_plan.revision + 1,
             is_replan=True,
+            escalation_session=escalation_session,
+            task_id=task_id,
         )

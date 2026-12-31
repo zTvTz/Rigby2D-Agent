@@ -785,3 +785,285 @@ def test_v243_interrupted_retry_rejects_non_recovery_task(tmp_path):
             acknowledge_possible_duplicate_side_effects=True,
         )
     assert store.load("task-001") == state
+
+# V2.4.3-A task-level interrupted resume authorization tests
+
+def make_pending_interrupted_store(tmp_path):
+    store, _ = make_store(tmp_path)
+    store.transition_task("task-001", "planning")
+    store.transition_task("task-001", "executing")
+    recovered = store.recover_interrupted("task-001")
+    return store, recovered
+
+
+def test_v243_task_resume_authorization_succeeds_and_audits(tmp_path):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+    authorized = store.authorize_interrupted_task_resume(
+        "task-001",
+        expected_revision=recovered.revision,
+        reviewer_rationale="Reviewed task state and confirmed it is safe to continue.",
+        acknowledge_possible_duplicate_side_effects=True,
+    )
+    assert authorized.status == "executing"
+    assert authorized.execution_status == "manual_resume_authorized"
+    assert authorized.revision == recovered.revision + 1
+    assert authorized.steps == recovered.steps
+    assert authorized.warnings[-1].startswith("manual_resume_authorization:v1:")
+    payload = json.loads(authorized.warnings[-1].split(":", 2)[2])
+    assert payload["source_revision"] == recovered.revision
+    assert payload["acknowledge_possible_duplicate_side_effects"] is True
+    assert store.load("task-001") == authorized
+
+
+def test_v243_task_resume_requires_interrupted_step_retry_authorization(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    with pytest.raises(TaskStateError, match="Unresolved failed or running steps"):
+        store.authorize_interrupted_task_resume(
+            "task-001",
+            expected_revision=recovered.revision,
+            reviewer_rationale="Reviewed.",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_task_resume_after_step_retry_authorization(tmp_path):
+    store, recovered = make_interrupted_retry_store(tmp_path)
+    retry = store.authorize_interrupted_step_retry(
+        "task-001", "inspect",
+        expected_revision=recovered.revision,
+        reviewer_rationale="Verified external state before retry.",
+        acknowledge_possible_duplicate_side_effects=True,
+    )
+    resumed = store.authorize_interrupted_task_resume(
+        "task-001",
+        expected_revision=retry.revision,
+        reviewer_rationale="Approved continuation after reviewing the retry.",
+        acknowledge_possible_duplicate_side_effects=True,
+    )
+    assert resumed.status == "executing"
+    assert resumed.execution_status == "manual_resume_authorized"
+    assert resumed.steps[0]["status"] == "ready"
+    assert resumed.steps[1]["status"] == "pending"
+    assert any(x.startswith("manual_retry_authorization:v1:") for x in resumed.warnings)
+    assert resumed.warnings[-1].startswith("manual_resume_authorization:v1:")
+
+
+def test_v243_task_resume_requires_explicit_side_effect_acknowledgement(tmp_path):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+    with pytest.raises(TaskStateError, match="explicitly acknowledged"):
+        store.authorize_interrupted_task_resume(
+            "task-001", expected_revision=recovered.revision,
+            reviewer_rationale="Reviewed.",
+            acknowledge_possible_duplicate_side_effects=False,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_task_resume_requires_nonempty_rationale(tmp_path):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+    with pytest.raises(TaskStateError, match="reviewer_rationale"):
+        store.authorize_interrupted_task_resume(
+            "task-001", expected_revision=recovered.revision,
+            reviewer_rationale="  ",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_task_resume_rejects_stale_revision(tmp_path):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+    with pytest.raises(TaskStateError, match="Stale state revision"):
+        store.authorize_interrupted_task_resume(
+            "task-001", expected_revision=recovered.revision - 1,
+            reviewer_rationale="Reviewed.",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_task_resume_rejects_non_interrupted_task(tmp_path):
+    store, _ = make_store(tmp_path)
+    state = store.transition_task("task-001", "planning")
+    with pytest.raises(TaskStateError, match="interrupted recovery state"):
+        store.authorize_interrupted_task_resume(
+            "task-001", expected_revision=state.revision,
+            reviewer_rationale="Reviewed.",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+
+
+def test_v243_transition_task_cannot_bypass_resume_authorization(tmp_path):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+    with pytest.raises(TaskStateError, match="task-level authorization"):
+        store.transition_task(
+            "task-001", "executing",
+            execution_status="manual_resume_authorized",
+            expected_revision=recovered.revision,
+        )
+    assert store.load("task-001") == recovered
+
+
+def test_v243_direct_save_cannot_bypass_resume_authorization(tmp_path):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+    data = recovered.to_dict()
+    data["status"] = "executing"
+    data["execution_status"] = "manual_resume_authorized"
+    candidate = TaskState.from_dict(data)
+    with pytest.raises(TaskStateError, match="task-level authorization"):
+        store.save(candidate, expected_revision=recovered.revision)
+    assert store.load("task-001") == recovered
+
+
+def test_v243_task_resume_authorization_cannot_be_reused(tmp_path):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+    authorized = store.authorize_interrupted_task_resume(
+        "task-001", expected_revision=recovered.revision,
+        reviewer_rationale="Approved once.",
+        acknowledge_possible_duplicate_side_effects=True,
+    )
+    with pytest.raises(TaskStateError, match="interrupted recovery state"):
+        store.authorize_interrupted_task_resume(
+            "task-001", expected_revision=authorized.revision,
+            reviewer_rationale="Attempt duplicate approval.",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == authorized
+
+
+def test_v243_task_resume_write_failure_keeps_disk_state_unchanged(tmp_path, monkeypatch):
+    store, recovered = make_pending_interrupted_store(tmp_path)
+
+    def fail_write(path, state):
+        raise TaskStateError("Simulated atomic write failure")
+
+    monkeypatch.setattr(store, "_write_atomic", fail_write)
+    with pytest.raises(TaskStateError, match="Simulated atomic write failure"):
+        store.authorize_interrupted_task_resume(
+            "task-001", expected_revision=recovered.revision,
+            reviewer_rationale="Approved after review.",
+            acknowledge_possible_duplicate_side_effects=True,
+        )
+    assert store.load("task-001") == recovered
+
+
+# V2.4.3-D3: persistence failure-window coverage.
+
+def _make_v243d3_running_step_store(tmp_path):
+    store, state = make_store(tmp_path)
+
+    state = store.transition_task(
+        "task-001",
+        "planning",
+        expected_revision=state.revision,
+    )
+    state = store.transition_task(
+        "task-001",
+        "executing",
+        expected_revision=state.revision,
+    )
+    state = store.transition_step(
+        "task-001",
+        "inspect",
+        "ready",
+        expected_revision=state.revision,
+    )
+    state = store.transition_step(
+        "task-001",
+        "inspect",
+        "running",
+        expected_revision=state.revision,
+    )
+
+    return store, state
+
+
+def test_v243d3_transition_step_write_failure_keeps_state_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    store, before = make_store(tmp_path)
+
+    def fail_write(path, state):
+        raise TaskStateError("Simulated atomic write failure")
+
+    monkeypatch.setattr(store, "_write_atomic", fail_write)
+
+    with pytest.raises(TaskStateError, match="Simulated atomic write failure"):
+        store.transition_step(
+            "task-001",
+            "inspect",
+            "ready",
+            expected_revision=before.revision,
+        )
+
+    assert store.load("task-001") == before
+
+
+def test_v243d3_transition_task_write_failure_keeps_state_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    store, before = make_store(tmp_path)
+
+    def fail_write(path, state):
+        raise TaskStateError("Simulated atomic write failure")
+
+    monkeypatch.setattr(store, "_write_atomic", fail_write)
+
+    with pytest.raises(TaskStateError, match="Simulated atomic write failure"):
+        store.transition_task(
+            "task-001",
+            "planning",
+            expected_revision=before.revision,
+        )
+
+    assert store.load("task-001") == before
+
+
+def test_v243d3_recover_interrupted_write_failure_keeps_state_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    store, state = _make_v243d3_running_step_store(tmp_path)
+
+    state = store.record_step_progress(
+        "task-001",
+        "inspect",
+        "started",
+        expected_revision=state.revision,
+    )
+    before = store.load("task-001")
+
+    def fail_write(path, state):
+        raise TaskStateError("Simulated atomic write failure")
+
+    monkeypatch.setattr(store, "_write_atomic", fail_write)
+
+    with pytest.raises(TaskStateError, match="Simulated atomic write failure"):
+        store.recover_interrupted("task-001")
+
+    assert store.load("task-001") == before
+
+
+def test_v243d3_started_progress_write_failure_keeps_state_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    store, state = _make_v243d3_running_step_store(tmp_path)
+    before = store.load("task-001")
+
+    def fail_write(path, state):
+        raise TaskStateError("Simulated atomic write failure")
+
+    monkeypatch.setattr(store, "_write_atomic", fail_write)
+
+    with pytest.raises(TaskStateError, match="Simulated atomic write failure"):
+        store.record_step_progress(
+            "task-001",
+            "inspect",
+            "started",
+            expected_revision=before.revision,
+        )
+
+    assert store.load("task-001") == before

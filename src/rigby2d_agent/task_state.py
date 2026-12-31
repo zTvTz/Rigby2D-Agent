@@ -569,6 +569,15 @@ class TaskStateStore:
                         f"Invalid task transition: {current.status} -> {validated.status}"
                     )
 
+                if (
+                    current.status == "blocked"
+                    and current.execution_status == "interrupted_recovery_required"
+                    and validated.status == "executing"
+                ):
+                    raise TaskStateError(
+                        "Interrupted task resume requires explicit task-level authorization."
+                    )
+
                 if validated.status == "completed":
                     raise TaskStateError(
                         "Task completion requires verified acceptance; "
@@ -1223,6 +1232,98 @@ class TaskStateStore:
                     item["status"] = "ready"
                     break
 
+            data["warnings"].append(audit_record)
+            data["revision"] = current.revision + 1
+            data["updated_at"] = _now()
+
+            updated = TaskState.from_dict(data)
+            self._write_atomic(path, updated)
+            return updated
+
+
+    def authorize_interrupted_task_resume(
+        self,
+        task_id: str,
+        *,
+        expected_revision: int,
+        reviewer_rationale: str,
+        acknowledge_possible_duplicate_side_effects: bool,
+    ) -> TaskState:
+        """Record explicit human approval before resuming interrupted execution."""
+        if (
+            isinstance(expected_revision, bool)
+            or not isinstance(expected_revision, int)
+            or expected_revision < 0
+        ):
+            raise TaskStateError("expected_revision must be non-negative.")
+
+        if not isinstance(reviewer_rationale, str) or not reviewer_rationale.strip():
+            raise TaskStateError("A non-empty reviewer_rationale is required.")
+
+        if acknowledge_possible_duplicate_side_effects is not True:
+            raise TaskStateError(
+                "Possible duplicate side effects must be explicitly acknowledged."
+            )
+
+        path = self._path(task_id)
+
+        with _lock_for(path):
+            if not path.is_file():
+                raise TaskStateError("Cannot authorize a missing task.")
+
+            current = self.load(task_id)
+
+            if current.revision != expected_revision:
+                raise TaskStateError(
+                    f"Stale state revision: expected {expected_revision}, "
+                    f"current {current.revision}."
+                )
+
+            if (
+                current.status != "blocked"
+                or current.execution_status != "interrupted_recovery_required"
+            ):
+                raise TaskStateError("Task is not in interrupted recovery state.")
+
+            if "executing" not in TASK_TRANSITIONS.get(current.status, set()):
+                raise TaskStateError("Interrupted task cannot transition to executing.")
+
+            unresolved = [
+                item["step_id"]
+                for item in current.steps
+                if item["status"] in {"failed", "running"}
+            ]
+
+            if unresolved:
+                raise TaskStateError(
+                    "Unresolved failed or running steps require separate review: "
+                    f"{unresolved}"
+                )
+
+            audit_payload = {
+                "source_revision": current.revision,
+                "reviewer_rationale": reviewer_rationale.strip(),
+                "acknowledge_possible_duplicate_side_effects": True,
+                "authorized_step_ids": [
+                    item["step_id"]
+                    for item in current.steps
+                    if item["status"] in {"ready", "pending"}
+                ],
+            }
+
+            audit_record = (
+                "manual_resume_authorization:v1:"
+                + json.dumps(
+                    audit_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+
+            data = current.to_dict()
+            data["status"] = "executing"
+            data["execution_status"] = "manual_resume_authorized"
             data["warnings"].append(audit_record)
             data["revision"] = current.revision + 1
             data["updated_at"] = _now()

@@ -1,0 +1,6 @@
+﻿V3.2-A protocol implementation rollback baseline
+Timestamp: 20261224-150511
+Source target absent before run: D:\AIProjects\Rigby2D-Agent\src\rigby2d_agent\model_escalation.py
+Test target absent before run: D:\AIProjects\Rigby2D-Agent\tests\test_model_escalation.py
+Only newly-created files may be removed during rollback.
+Existing project files are not modified by this operation.

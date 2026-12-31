@@ -13,11 +13,30 @@ from rigby2d_agent.llm_client import (
 
 
 class ModelRouterError(RuntimeError):
-    """Raised when model routing cannot produce a valid response."""
+    """Raised when model routing cannot produce a valid response.
 
-    def __init__(self, message: str, attempts: Sequence[str] = ()):
+    retryable indicates whether an outer model-tier coordinator may
+    safely attempt another model tier.
+    cause preserves the underlying failure.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        attempts: Sequence[str] = (),
+        *,
+        retryable: bool = False,
+        cause: BaseException | None = None,
+    ):
+        if not isinstance(retryable, bool):
+            raise TypeError("retryable must be bool.")
+        if cause is not None and not isinstance(cause, BaseException):
+            raise TypeError("cause must be an exception or None.")
+
         super().__init__(message)
         self.attempts = tuple(attempts)
+        self.retryable = retryable
+        self.cause = cause
 
 
 class ModelProviderError(RuntimeError):
@@ -197,6 +216,7 @@ class ModelRouter:
             raise TypeError("request must be an LLMRequest.")
 
         attempts = []
+        last_error: BaseException | None = None
 
         for index, endpoint in enumerate(self.endpoints):
             try:
@@ -209,9 +229,12 @@ class ModelRouter:
                 ):
                     raise ModelRouterError(
                         "Provider error identity does not match "
-                        f"the configured endpoint {endpoint.provider!r}."
+                        f"the configured endpoint {endpoint.provider!r}.",
+                        retryable=False,
+                        cause=exc,
                     ) from exc
 
+                last_error = exc
                 attempts.append(
                     self._attempt_description(endpoint, exc)
                 )
@@ -221,9 +244,12 @@ class ModelRouter:
                         "Non-retryable provider error; failover stopped. "
                         + attempts[-1],
                         attempts,
+                        retryable=False,
+                        cause=exc,
                     ) from exc
 
             except (TimeoutError, ConnectionError) as exc:
+                last_error = exc
                 attempts.append(
                     self._attempt_description(endpoint, exc)
                 )
@@ -241,4 +267,6 @@ class ModelRouter:
             f"{self.model_id!r} failed. "
             + "; ".join(attempts),
             attempts,
+            retryable=True,
+            cause=last_error,
         )
