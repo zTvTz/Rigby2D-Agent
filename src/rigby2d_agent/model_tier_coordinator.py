@@ -1,6 +1,7 @@
-"""Coordinate model requests across local and cloud model tiers."""
+﻿"""Coordinate model requests across local and cloud model tiers."""
 
 from __future__ import annotations
+import asyncio
 import inspect
 import threading
 import time
@@ -12,6 +13,7 @@ from enum import Enum
 from typing import Callable
 
 from rigby2d_agent.llm_client import LLMClient, LLMRequest, LLMResponse
+from rigby2d_agent.dynamic_budget import DynamicBudgetManager, ModelCapabilities
 from rigby2d_agent.model_router import (
     ModelProviderError,
     ModelRouter,
@@ -207,6 +209,7 @@ class ModelTierCoordinator:
         event_callback: EventCallback | None = None,
         usage_policy: ModelUsagePolicy = ModelUsagePolicy.AUTO,
         dialogue_observer=None,
+        budget_manager: DynamicBudgetManager | None = None,
     ):
         if local is not None:
             if not isinstance(local, ModelTierEndpoint):
@@ -243,6 +246,11 @@ class ModelTierCoordinator:
         ):
             raise TypeError('dialogue_observer must provide record_model_request().')
         self._dialogue_observer = dialogue_observer
+        if budget_manager is not None and not isinstance(budget_manager, DynamicBudgetManager):
+            raise TypeError('budget_manager must be a DynamicBudgetManager or None.')
+        self._budget_manager = budget_manager or DynamicBudgetManager.from_environment()
+        self._local_capabilities_lock = asyncio.Lock()
+        self._local_capabilities_loaded = False
         self._policy_lock = threading.Lock()
         self._usage_policy = usage_policy
 
@@ -367,6 +375,47 @@ class ModelTierCoordinator:
             response=response,
         )
         return response
+
+    async def _prepare_local_request(self, request: LLMRequest) -> LLMRequest:
+        # Discover local runtime limits once, then apply a request-specific budget.
+        async with self._local_capabilities_lock:
+            if not self._local_capabilities_loaded:
+                try:
+                    endpoint = self._local
+                    client = getattr(endpoint, "client", None)
+                    model_info = getattr(client, "model_info", None)
+
+                    if callable(model_info):
+                        info = model_info()
+                        if inspect.isawaitable(info):
+                            info = await info
+
+                        if isinstance(info, dict):
+                            context_tokens = info.get("context_tokens")
+                            max_output_tokens = info.get(
+                                "max_output_tokens",
+                                context_tokens,
+                            )
+                            if (
+                                type(context_tokens) is int
+                                and type(max_output_tokens) is int
+                                and context_tokens >= 256
+                                and max_output_tokens >= 128
+                            ):
+                                self._budget_manager.update_capabilities(
+                                    ModelCapabilities(
+                                        context_tokens=context_tokens,
+                                        max_output_tokens=max_output_tokens,
+                                    )
+                                )
+                except Exception:
+                    # Provider metadata is advisory; retain configured safe limits.
+                    pass
+                finally:
+                    self._local_capabilities_loaded = True
+
+        prepared, _decision = self._budget_manager.apply(request)
+        return prepared
 
     async def _call_cloud(
         self,
@@ -511,9 +560,11 @@ class ModelTierCoordinator:
                 "Unsupported model usage policy."
             )
 
+        local_request = await self._prepare_local_request(request)
+
         try:
             response = await self._complete_observed(
-                local, request, request_id=request_id,
+                local, local_request, request_id=request_id,
                 fallback_reason=None,
             )
 
@@ -639,3 +690,4 @@ class ModelTierCoordinator:
             )
         )
         return response
+

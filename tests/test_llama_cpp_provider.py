@@ -145,6 +145,51 @@ def test_model_info_reads_v1_models(monkeypatch):
 
     assert seen["url"] == "http://127.0.0.1:8080/v1/models"
     assert result["data"][0]["id"] == "Qwen3-8B-Q4_K_M"
+    assert result["context_tokens"] is None
+    assert result["max_output_tokens"] is None
+    assert result["capabilities_source"] == "llama_cpp_v1_models"
+
+
+def test_model_info_extracts_runtime_context_not_training_context(monkeypatch):
+    provider = make_provider()
+
+    def fake_urlopen(request, timeout):
+        return FakeResponse({
+            "object": "list",
+            "data": [{
+                "id": "Qwen3-8B-Local",
+                "meta": {"n_ctx": 4096, "n_ctx_train": 40960},
+            }],
+        })
+
+    monkeypatch.setattr(
+        "rigby2d_agent.llama_cpp_provider.urllib.request.urlopen",
+        fake_urlopen,
+    )
+    result = provider._model_info_sync()
+
+    assert result["context_tokens"] == 4096
+    assert result["max_output_tokens"] == 4096
+    assert result["training_context_tokens"] == 40960
+    assert result["data"][0]["meta"]["n_ctx"] == 4096
+
+
+def test_model_info_ignores_invalid_context_metadata(monkeypatch):
+    provider = make_provider()
+    monkeypatch.setattr(
+        "rigby2d_agent.llama_cpp_provider.urllib.request.urlopen",
+        lambda request, timeout: FakeResponse({
+            "data": [{
+                "id": "local",
+                "meta": {"n_ctx": "unknown", "n_ctx_train": 40960},
+            }],
+        }),
+    )
+    result = provider._model_info_sync()
+
+    assert result["context_tokens"] is None
+    assert result["max_output_tokens"] is None
+    assert result["training_context_tokens"] == 40960
 
 
 def test_model_info_rejects_invalid_response(monkeypatch):

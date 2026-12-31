@@ -167,7 +167,35 @@ class LlamaCppProvider:
                 "llama-server /v1/models response has no data list."
             )
 
-        return data
+        # Normalize runtime capabilities without changing the raw response.
+        # n_ctx is the active server context, not n_ctx_train.
+        first_model = models[0] if models else {}
+        if not isinstance(first_model, dict):
+            first_model = {}
+
+        meta = first_model.get("meta", {})
+        if not isinstance(meta, dict):
+            meta = {}
+
+        def positive_int(value):
+            if isinstance(value, bool):
+                return None
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return parsed if parsed > 0 else None
+
+        context_tokens = positive_int(meta.get("n_ctx"))
+        training_context_tokens = positive_int(meta.get("n_ctx_train"))
+
+        normalized = dict(data)
+        normalized["model_id"] = first_model.get("id")
+        normalized["context_tokens"] = context_tokens
+        normalized["training_context_tokens"] = training_context_tokens
+        normalized["max_output_tokens"] = context_tokens
+        normalized["capabilities_source"] = "llama_cpp_v1_models"
+        return normalized
 
     async def model_info(self) -> Mapping[str, object]:
         return await asyncio.to_thread(self._model_info_sync)
