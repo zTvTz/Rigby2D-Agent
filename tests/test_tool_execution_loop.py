@@ -1,4 +1,4 @@
-import pytest
+﻿import pytest
 
 from rigby2d_agent.llm_client import (
     LLMMessage,
@@ -816,3 +816,226 @@ async def test_result_persistence_failure_stops_loop_without_retry():
     assert len(mcp.calls) == 1
     assert len(llm.requests) == 1
     assert events == ["started"]
+@pytest.mark.asyncio
+async def test_read_tool_result_uses_local_store_without_mcp_call():
+    class FakeResultStore:
+        def __init__(self):
+            self.put_calls = []
+            self.read_calls = []
+
+        def put(self, **kwargs):
+            self.put_calls.append(kwargs)
+            return {
+                "artifact_id": "a" * 64,
+                "task_id": kwargs["task_id"],
+                "step_id": kwargs["step_id"],
+                "tool_call_id": kwargs["tool_call_id"],
+                "tool_name": kwargs["tool_name"],
+                "sha256": "b" * 64,
+                "size_bytes": 256,
+                "top_level_keys": ["valid", "details"],
+            }
+
+        def read(self, task_id, artifact_id, **kwargs):
+            self.read_calls.append((task_id, artifact_id, kwargs))
+            return {"valid": True, "details": {"bones": 36}}
+
+    store = FakeResultStore()
+    read_call = ToolCall(
+        id="read_1",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": "a" * 64,
+            "path": "details",
+            "offset": 0,
+            "limit": 50,
+        },
+    )
+
+    llm = FakeLLM([
+        assistant_tool(call("inspect_1")),
+        assistant_tool(read_call),
+        assistant_final("The stored inspection reports 36 bones."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        task_id="local-read-test",
+        step_id="inspect",
+        tool_result_store=store,
+    )
+
+    result = await loop.run("Inspect the project.", "You are an expert.")
+
+    assert result.status == "model_completed"
+    assert result.tool_calls == 2
+    assert result.tool_calls_succeeded == 2
+    assert len(mcp.calls) == 1
+    assert mcp.calls[0][0] == "inspect_project"
+
+    assert len(store.put_calls) == 1
+    assert len(store.read_calls) == 1
+    assert store.read_calls[0] == (
+        "local-read-test",
+        "a" * 64,
+        {"path": "details", "offset": 0, "limit": 50},
+    )
+
+    assert any(
+        tool.name == "read_tool_result"
+        for tool in llm.requests[1].tools
+    )
+    assert any(
+        message.role == "tool"
+        and '"stored_result"' in message.content
+        and '"bones"' in message.content
+        and "36" in message.content
+        for message in result.messages
+    )
+
+@pytest.mark.asyncio
+async def test_read_tool_result_reads_local_store_without_mcp_call(tmp_path):
+    from rigby2d_agent.tool_result_store import ToolResultStore
+
+    task_id = "local-read-task"
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id=task_id,
+        step_id="inspect",
+        tool_call_id="original_call",
+        tool_name="describe_rig",
+        result={
+            "structuredContent": {
+                "bones": [
+                    {"name": "root"},
+                    {"name": "arm"},
+                    {"name": "hand"},
+                ]
+            }
+        },
+    )
+
+    read_call = ToolCall(
+        id="read_call_1",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": manifest["artifact_id"],
+            "path": "structuredContent.bones",
+            "offset": 1,
+            "limit": 1,
+        },
+    )
+
+    llm = FakeLLM([
+        assistant_tool(read_call),
+        assistant_final("Read completed."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        task_id=task_id,
+        step_id="next_step",
+        tool_result_store=store,
+    )
+
+    result = await loop.run("Read the stored bones.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 1
+    assert result.tool_calls_failed == 0
+    assert mcp.calls == []
+
+    tool_messages = [
+        item for item in result.messages if item.role == "tool"
+    ]
+    assert len(tool_messages) == 1
+    assert '"total":3' in tool_messages[0].content
+    assert '"name":"arm"' in tool_messages[0].content
+
+    available_tools = llm.requests[0].tools
+    assert any(
+        getattr(tool, "name", None) == "read_tool_result"
+        for tool in available_tools
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_tool_result_missing_path_is_reported_without_mcp_call(tmp_path):
+    from rigby2d_agent.tool_result_store import ToolResultStore
+
+    task_id = "local-read-error-task"
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id=task_id,
+        step_id="inspect",
+        tool_call_id="original_call",
+        tool_name="inspect_project",
+        result={"valid": True},
+    )
+
+    read_call = ToolCall(
+        id="read_call_missing",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": manifest["artifact_id"],
+            "path": "missing.field",
+        },
+    )
+
+    llm = FakeLLM([
+        assistant_tool(read_call),
+        assistant_final("Read error handled."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        task_id=task_id,
+        step_id="next_step",
+        tool_result_store=store,
+    )
+
+    result = await loop.run("Read a missing field.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 0
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+    tool_messages = [
+        item for item in result.messages if item.role == "tool"
+    ]
+    assert len(tool_messages) == 1
+    assert "execution_error" in tool_messages[0].content
+
+
+@pytest.mark.asyncio
+async def test_read_tool_result_without_store_never_calls_mcp():
+    read_call = ToolCall(
+        id="read_call_no_store",
+        name="read_tool_result",
+        arguments={"artifact_id": "a" * 64},
+    )
+
+    llm = FakeLLM([
+        assistant_tool(read_call),
+        assistant_final("Unavailable."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Read stored data.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []

@@ -130,3 +130,113 @@ def test_same_call_is_idempotent_but_conflicting_result_is_rejected(tmp_path):
 
     with pytest.raises(ToolResultStoreError, match="conflicting retry"):
         store.put(**kwargs, result={"ok": False})
+
+def test_read_pagination_handles_end_and_beyond_end_offsets(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-page", step_id="inspect",
+        tool_call_id="call-page", tool_name="describe_rig",
+        result={"bones": [{"id": 1}, {"id": 2}, {"id": 3}]},
+    )
+    end_page = store.read(
+        "task-page", manifest["artifact_id"],
+        path="bones", offset=3, limit=2,
+    )
+    beyond_page = store.read(
+        "task-page", manifest["artifact_id"],
+        path="bones", offset=20, limit=2,
+    )
+    assert end_page["total"] == 3
+    assert end_page["items"] == []
+    assert beyond_page["items"] == []
+
+
+@pytest.mark.parametrize(
+    ("offset", "limit"),
+    [(-1, 10), (True, 10), (1.5, 10), (0, 0), (0, 501), (0, True)],
+)
+def test_read_rejects_invalid_pagination_arguments(tmp_path, offset, limit):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-limits", step_id="inspect",
+        tool_call_id="call-limits", tool_name="inspect_project",
+        result={"items": [1, 2]},
+    )
+    with pytest.raises(ToolResultStoreError):
+        store.read(
+            "task-limits", manifest["artifact_id"],
+            path="items", offset=offset, limit=limit,
+        )
+
+
+def test_read_returns_nested_scalar_and_rejects_scalar_offset(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-scalar", step_id="inspect",
+        tool_call_id="call-scalar", tool_name="inspect_project",
+        result={"structuredContent": {"bones_count": 36}},
+    )
+    value = store.read(
+        "task-scalar", manifest["artifact_id"],
+        path="structuredContent.bones_count",
+    )
+    assert value["value"] == 36
+
+    with pytest.raises(ToolResultStoreError, match="only valid for list"):
+        store.read(
+            "task-scalar", manifest["artifact_id"],
+            path="structuredContent.bones_count", offset=1,
+        )
+
+    with pytest.raises(ToolResultStoreError, match="Field path"):
+        store.read(
+            "task-scalar", manifest["artifact_id"],
+            path="structuredContent..bones_count",
+        )
+
+
+def test_artifacts_are_isolated_by_task_id(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-owner", step_id="inspect",
+        tool_call_id="call-owner", tool_name="inspect_project",
+        result={"private_result": True},
+    )
+    with pytest.raises(ToolResultStoreError, match="does not exist"):
+        store.get("task-other", manifest["artifact_id"])
+
+
+def test_size_tampering_is_rejected_even_when_result_hash_matches(tmp_path):
+    import json
+
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-size", step_id="inspect",
+        tool_call_id="call-size", tool_name="inspect_project",
+        result={"valid": True},
+    )
+    artifact = tmp_path / "task-size" / (manifest["artifact_id"] + ".json")
+    envelope = json.loads(artifact.read_text(encoding="utf-8"))
+    envelope["size_bytes"] += 1
+    artifact.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(ToolResultStoreError, match="size"):
+        store.get("task-size", manifest["artifact_id"])
+
+
+def test_task_metadata_tampering_is_rejected(tmp_path):
+    import json
+
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-metadata", step_id="inspect",
+        tool_call_id="call-metadata", tool_name="inspect_project",
+        result={"valid": True},
+    )
+    artifact = tmp_path / "task-metadata" / (manifest["artifact_id"] + ".json")
+    envelope = json.loads(artifact.read_text(encoding="utf-8"))
+    envelope["task_id"] = "task-forged"
+    artifact.write_text(json.dumps(envelope), encoding="utf-8")
+
+    with pytest.raises(ToolResultStoreError, match="task_id mismatch"):
+        store.get("task-metadata", manifest["artifact_id"])

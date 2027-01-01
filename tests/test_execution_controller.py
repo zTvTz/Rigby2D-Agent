@@ -234,6 +234,55 @@ def test_dependency_order_is_respected():
     assert len(loops) == 2
 
 
+def test_completed_step_manifests_are_passed_to_next_step():
+    plan = make_plan([
+        make_step("first"),
+        make_step("second", ("first",)),
+    ])
+
+    first_result = FakeResult()
+    first_result.artifact_manifests = ({
+        "artifact_id": "saved-first-result",
+        "task_id": "task-cross-step",
+        "step_id": "first",
+        "tool_name": "inspect_project",
+        "sha256": "a" * 64,
+    },)
+
+    second_result = FakeResult()
+    results = [first_result, second_result]
+    prompts = []
+    loops = []
+
+    def factory(**options):
+        result = results[len(loops)]
+        loop = FakeLoop(result)
+        loop.options = options
+
+        original_run = loop.run
+
+        async def capture_run(task, system_prompt):
+            prompts.append(system_prompt)
+            return await original_run(task, system_prompt)
+
+        loop.run = capture_run
+        loops.append(loop)
+        return loop
+
+    instance, _ = controller(plan=plan, factory=factory)
+    report = run(instance.run(make_task()))
+
+    assert report.execution_status == "execution_completed"
+    assert [item["step_id"] for item in report.steps] == ["first", "second"]
+    assert len(prompts) == 2
+
+    second_prompt = prompts[1]
+    assert "saved-first-result" in second_prompt
+    assert '"artifact_manifests"' in second_prompt
+    assert '"step_id": "first"' in second_prompt
+    assert '"tool_name": "inspect_project"' in second_prompt
+
+
 
 def test_retrieval_receives_only_locally_permitted_tools():
     instance, _ = controller()
@@ -437,7 +486,7 @@ def test_report_to_dict_returns_json_compatible_data():
 from rigby2d_agent.task_state import TaskStateStore
 
 
-def _make_interrupted_resume_task(tmp_path):
+def _make_interrupted_resume_task(tmp_path, artifact_manifests=None):
     task = make_task()
     plan = make_plan([
         make_step("first"),
@@ -481,6 +530,7 @@ def _make_interrupted_resume_task(tmp_path):
             "tool_calls": 1,
             "tool_calls_succeeded": 1,
             "tool_calls_failed": 0,
+            "artifact_manifests": list(artifact_manifests or []),
         },
         final_message="First step completed.",
         tool_calls=1,
@@ -520,6 +570,7 @@ class _ResumeFakeLoop:
         self.options = options
 
     async def run(self, task, system_prompt):
+        self.system_prompt = system_prompt
         callback = self.options["event_callback"]
         marker = object()
         await callback("started", marker)
@@ -583,6 +634,39 @@ def test_resume_preserves_completed_steps_and_cumulative_unknown_calls(tmp_path)
     assert len(report.steps) == 2
     assert report.steps[0]["step_id"] == "first"
     assert report.steps[0]["status"] == "completed"
+
+
+def test_resume_restores_completed_step_manifests_into_next_step(tmp_path):
+    manifest = {
+        "artifact_id": "persisted-before-interruption",
+        "task_id": "resume-controller-test",
+        "step_id": "first",
+        "tool_name": "inspect_project",
+        "sha256": "b" * 64,
+    }
+
+    task, plan, store, task_id, state = _make_interrupted_resume_task(
+        tmp_path,
+        artifact_manifests=[manifest],
+    )
+    state = _authorize_resume(store, task_id, state)
+
+    instance, loops = _resume_controller(store, FakeResult())
+    report = run(instance.resume(task_id))
+
+    assert report.execution_status == "execution_completed"
+    assert len(loops) == 1
+
+    first_report = next(
+        item for item in report.steps if item["step_id"] == "first"
+    )
+    assert first_report["artifact_manifests"] == [manifest]
+
+    second_prompt = loops[0].system_prompt
+    assert "persisted-before-interruption" in second_prompt
+    assert '"artifact_manifests"' in second_prompt
+    assert '"step_id": "first"' in second_prompt
+    assert '"tool_name": "inspect_project"' in second_prompt
 
 
 def test_resume_rejects_missing_task_level_authorization(tmp_path):

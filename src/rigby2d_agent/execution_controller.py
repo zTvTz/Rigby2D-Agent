@@ -321,6 +321,11 @@ class ExecutionController:
             "Execute only the current plan step using the supplied tools. "
             "Do not claim an operation succeeded unless a tool result supports it. "
             "Do not invent tool names or parameters. If blocked, explain the blocker. "
+            "Previously completed steps may include artifact_manifests. "
+            "When saved data is needed, call read_tool_result with the corresponding "
+            "artifact_id and a specific field path. Paginate arrays instead of "
+            "requesting the entire result. Do not repeat an MCP operation merely "
+            "to recover data that is already stored. "
             "The controller will independently review execution evidence.\n\n"
             "Current execution context:\n"
             + json.dumps(context, ensure_ascii=False, allow_nan=False)
@@ -845,6 +850,12 @@ class ExecutionController:
             record = state_steps[step.step_id]
             if record["status"] == "completed":
                 completed.add(step.step_id)
+                persisted_evidence = record.get("evidence")
+                persisted_manifests = (
+                    persisted_evidence.get("artifact_manifests", [])
+                    if isinstance(persisted_evidence, Mapping)
+                    else []
+                )
                 reports.append({
                     "step_id": step.step_id,
                     "objective": step.objective,
@@ -855,6 +866,7 @@ class ExecutionController:
                     "tool_calls_failed": record["tool_calls_failed"],
                     "final_message": record["final_message"],
                     "evidence": record["evidence"],
+                    "artifact_manifests": list(persisted_manifests),
                 })
 
         errors = []
@@ -992,6 +1004,7 @@ class ExecutionController:
                         "step_id": item["step_id"],
                         "objective": item["objective"],
                         "final_message": item["final_message"],
+                        "artifact_manifests": item.get("artifact_manifests", []),
                     }
                     for item in reports
                     if item["status"] == "completed"
@@ -1067,6 +1080,10 @@ class ExecutionController:
                     "tool_calls_failed": cumulative_failed,
                     "final_message": result.final_message or "",
                     "finish_reason": result.finish_reason,
+                    "artifact_manifests": [
+                        dict(item)
+                        for item in (getattr(result, "artifact_manifests", ()) or ())
+                    ],
                 })
 
                 step_ok = (
@@ -1081,6 +1098,10 @@ class ExecutionController:
                         "tool_calls": cumulative_calls,
                         "tool_calls_succeeded": cumulative_succeeded,
                         "tool_calls_failed": cumulative_failed,
+                        "artifact_manifests": [
+                            dict(item)
+                            for item in (getattr(result, "artifact_manifests", ()) or ())
+                        ],
                     }
                     latest = self.task_state_store.transition_step(
                         task_id,
@@ -1500,6 +1521,7 @@ class ExecutionController:
                             "step_id": item["step_id"],
                             "objective": item["objective"],
                             "final_message": item["final_message"],
+                            "artifact_manifests": item.get("artifact_manifests", []),
                         }
                         for item in reports
                         if item["status"] == "completed"
