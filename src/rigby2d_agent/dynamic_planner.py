@@ -142,6 +142,10 @@ The object must contain exactly these fields:
 
 Rules:
 - Use between 1 and 64 steps.
+- Prefer the smallest sufficient plan, normally 2 to 6 steps; use more only when task complexity requires it.
+- Keep rationale and objectives concise. Avoid repeating the task definition or information already present in other steps.
+- Keep expected outputs and verification criteria specific but brief.
+- Never omit required verification criteria merely to shorten the plan.
 - Every step must have a unique step_id.
 - step_id must start with a lowercase letter and contain only lowercase
   letters, digits, underscores, or hyphens.
@@ -417,6 +421,67 @@ def _validate_plan(
     )
 
 
+def _compact_replan_state(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep planning-relevant state without copying verbose execution output."""
+    state = dict(value)
+
+    for key in ("failed_step_id", "failed_step_objective"):
+        item = state.get(key)
+        if isinstance(item, str) and len(item) > 600:
+            state[key] = item[:600] + " ...[truncated]"
+
+    reports = state.get("step_reports")
+    if isinstance(reports, list):
+        compact_reports = []
+        report_fields = (
+            "step_id",
+            "status",
+            "objective",
+            "error",
+            "tool_calls",
+            "tool_calls_succeeded",
+            "tool_calls_failed",
+            "finish_reason",
+            "final_message",
+        )
+        for report in reports[-3:]:
+            if not isinstance(report, Mapping):
+                continue
+            compact = {}
+            for key in report_fields:
+                if key not in report:
+                    continue
+                item = report[key]
+                if isinstance(item, str):
+                    limit = 1200 if key in {"error", "final_message"} else 500
+                    if len(item) > limit:
+                        item = item[:limit] + " ...[truncated]"
+                if isinstance(item, (str, int, float, bool)) or item is None:
+                    compact[key] = item
+
+            manifests = report.get("artifact_manifests")
+            if isinstance(manifests, list):
+                compact["artifact_manifests"] = [
+                    {
+                        key: manifest[key]
+                        for key in (
+                            "artifact_id",
+                            "tool_name",
+                            "sha256",
+                            "size_bytes",
+                            "top_level_keys",
+                        )
+                        if key in manifest
+                    }
+                    for manifest in manifests[:4]
+                    if isinstance(manifest, Mapping)
+                ]
+            compact_reports.append(compact)
+        state["step_reports"] = compact_reports
+
+    return state
+
+
 class DynamicPlanner:
     """Generate and revise task plans through the shared LLMClient."""
 
@@ -579,12 +644,19 @@ class DynamicPlanner:
             max_length=20000,
         )
 
+        prompt_state: dict[str, Any] = {}
         if current_state is not None:
             if not isinstance(current_state, Mapping):
                 raise TypeError("current_state must be a mapping or None")
             try:
-                state_json = json.dumps(
+                json.dumps(
                     dict(current_state),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                prompt_state = _compact_replan_state(current_state)
+                state_json = json.dumps(
+                    prompt_state,
                     ensure_ascii=False,
                     allow_nan=False,
                 )
@@ -592,8 +664,13 @@ class DynamicPlanner:
                 raise PlanningError(
                     f"current_state must be JSON serializable: {exc}"
                 ) from exc
-            if len(state_json) > 30000:
-                raise PlanningError("current_state exceeds 30000 characters")
+            if len(state_json) > 12000:
+                raise PlanningError(
+                    "Compacted current_state exceeds 12000 characters"
+                )
+
+        if len(feedback) > 4000:
+            feedback = feedback[:4000] + " ...[truncated]"
 
         user_content = json.dumps(
             {
@@ -601,9 +678,7 @@ class DynamicPlanner:
                 "task_definition": task.to_dict(),
                 "current_plan": current_plan.to_dict(),
                 "execution_feedback": feedback,
-                "current_state": (
-                    dict(current_state) if current_state is not None else {}
-                ),
+                "current_state": prompt_state,
                 "instructions": (
                     "Revise only what is necessary. Preserve completed work "
                     "where appropriate. Account for failures and new evidence. "

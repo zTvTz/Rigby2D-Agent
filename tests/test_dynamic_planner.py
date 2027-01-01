@@ -409,3 +409,125 @@ def test_current_state_must_be_mapping():
                 current_state=["not", "a", "mapping"],
             )
         )
+
+
+def test_compact_replan_state_preserves_critical_context():
+    from rigby2d_agent.dynamic_planner import _compact_replan_state
+
+    reports = [
+        {
+            "step_id": f"step_{index}",
+            "status": "completed",
+            "objective": f"Objective {index}",
+            "final_message": "x" * 3000,
+            "error": None,
+            "internal_debug_data": "must not enter the planning prompt",
+            "artifact_manifests": [
+                {
+                    "artifact_id": f"artifact_{index}",
+                    "tool_name": "inspect_project",
+                    "sha256": "a" * 64,
+                    "size_bytes": 2048,
+                    "top_level_keys": ["structuredContent"],
+                    "raw_result": "must not enter the planning prompt",
+                }
+            ],
+        }
+        for index in range(5)
+    ]
+    original = {
+        "completed_step_ids": ["step_0", "step_1"],
+        "failed_step_id": "step_4",
+        "failed_step_objective": "Investigate the failed step",
+        "remaining_step_ids": ["step_5"],
+        "step_reports": reports,
+    }
+
+    compact = _compact_replan_state(original)
+
+    assert compact["completed_step_ids"] == ["step_0", "step_1"]
+    assert compact["failed_step_id"] == "step_4"
+    assert compact["remaining_step_ids"] == ["step_5"]
+    assert [item["step_id"] for item in compact["step_reports"]] == [
+        "step_2", "step_3", "step_4"
+    ]
+
+    last_report = compact["step_reports"][-1]
+    assert len(last_report["final_message"]) < 1300
+    assert last_report["artifact_manifests"][0]["artifact_id"] == "artifact_4"
+    assert "raw_result" not in last_report["artifact_manifests"][0]
+    assert "internal_debug_data" not in last_report
+
+    # Compaction must not mutate the full persisted report.
+    assert len(original["step_reports"]) == 5
+    assert len(original["step_reports"][-1]["final_message"]) == 3000
+    assert "raw_result" in original["step_reports"][-1]["artifact_manifests"][0]
+
+
+def test_compact_replan_state_limits_long_failure_fields():
+    from rigby2d_agent.dynamic_planner import _compact_replan_state
+
+    compact = _compact_replan_state({
+        "failed_step_id": "failed",
+        "failed_step_objective": "o" * 1000,
+        "step_reports": [{
+            "step_id": "failed",
+            "status": "failed",
+            "error": "e" * 5000,
+            "final_message": "m" * 5000,
+        }],
+    })
+
+    assert len(compact["failed_step_objective"]) < 620
+    assert len(compact["step_reports"][0]["error"]) < 1250
+    assert len(compact["step_reports"][0]["final_message"]) < 1250
+    assert compact["step_reports"][0]["error"].endswith("...[truncated]")
+
+
+def test_replan_prompt_uses_compacted_state_and_bounded_feedback():
+    planner, client = planner_for()
+    original = run(planner.plan(make_task()))
+    client.content = json.dumps(make_payload(
+        replan_rationale="Continue with the remaining work."
+    ))
+
+    reports = [
+        {
+            "step_id": f"step_{index}",
+            "status": "failed" if index == 11 else "completed",
+            "final_message": "x" * 3000,
+            "artifact_manifests": [{
+                "artifact_id": f"artifact_{index}",
+                "tool_name": "inspect_project",
+                "sha256": "b" * 64,
+                "size_bytes": 1024,
+                "raw_result": "large raw result",
+            }],
+        }
+        for index in range(12)
+    ]
+
+    run(planner.replan(
+        make_task(),
+        original,
+        "failure details " * 500,
+        current_state={
+            "completed_step_ids": [f"step_{i}" for i in range(11)],
+            "failed_step_id": "step_11",
+            "remaining_step_ids": ["retry"],
+            "step_reports": reports,
+        },
+    ))
+
+    payload = json.loads(client.requests[1].messages[1].content)
+    state = payload["current_state"]
+
+    assert len(payload["execution_feedback"]) <= 4020
+    assert payload["execution_feedback"].endswith("...[truncated]")
+    assert state["completed_step_ids"] == [f"step_{i}" for i in range(11)]
+    assert len(state["step_reports"]) == 3
+    assert all(
+        "raw_result" not in manifest
+        for report in state["step_reports"]
+        for manifest in report.get("artifact_manifests", [])
+    )
