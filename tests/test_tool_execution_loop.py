@@ -5,6 +5,7 @@ from rigby2d_agent.llm_client import (
     LLMResponse,
     ToolCall,
 )
+from rigby2d_agent.openai_compatible import ToolArgumentsParseError
 from rigby2d_agent.tool_execution_loop import (
     ToolExecutionError,
     ToolResultPersistenceError,
@@ -55,7 +56,10 @@ class FakeLLM:
         self.requests.append(request)
         if not self.responses:
             raise AssertionError("Unexpected additional LLM request.")
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 class FakeMCP:
@@ -1039,3 +1043,63 @@ async def test_read_tool_result_without_store_never_calls_mcp():
     assert result.status == "model_completed"
     assert result.tool_calls_failed == 1
     assert mcp.calls == []
+
+
+
+def _make_tool_arguments_parse_error():
+    error = ToolArgumentsParseError.__new__(ToolArgumentsParseError)
+    ValueError.__init__(error, "truncated tool arguments")
+    error.tool_name = "inspect_project"
+    error.finish_reason = "length"
+    error.argument_length = 128
+    error.json_error_position = 127
+    return error
+
+
+@pytest.mark.asyncio
+async def test_tool_argument_parse_error_recovers_once():
+    llm = FakeLLM([
+        _make_tool_arguments_parse_error(),
+        assistant_tool(call("recovered_call")),
+        assistant_final("Inspection completed."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.final_message == "Inspection completed."
+    assert result.rounds == 3
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 1
+    assert result.tool_calls_failed == 0
+    assert len(llm.requests) == 3
+    assert llm.requests[1].messages[-1].role == "user"
+    assert "were not executed" in llm.requests[1].messages[-1].content
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_argument_parse_error_stops_after_one_recovery():
+    llm = FakeLLM([
+        _make_tool_arguments_parse_error(),
+        _make_tool_arguments_parse_error(),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "incomplete"
+    assert result.finish_reason == "length"
+    assert result.rounds == 2
+    assert result.tool_calls == 0
+    assert result.tool_calls_succeeded == 0
+    assert result.tool_calls_failed == 0
+    assert len(llm.requests) == 2
+    assert len(mcp.calls) == 0
+    assert not any(
+        message.role == "assistant" and message.tool_calls
+        for message in result.messages
+    )

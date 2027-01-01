@@ -156,18 +156,40 @@ class DialogueObserver:
         self, *, request_id, phase, task_id, tier, provider, model_id,
         duration_ms, error
     ):
-        self._write(
-            "model_error",
-            request_id=request_id,
-            phase=phase,
-            task_id=task_id,
-            tier=tier,
-            provider=provider,
-            model_id=model_id,
-            duration_ms=duration_ms,
-            error_type=type(error).__name__,
-            error=_clean_text(str(error)),
-        )
+        fields = {
+            "request_id": request_id,
+            "phase": phase,
+            "task_id": task_id,
+            "tier": tier,
+            "provider": provider,
+            "model_id": model_id,
+            "duration_ms": duration_ms,
+            "error_type": type(error).__name__,
+            "error": _clean_text(str(error)),
+        }
+
+        diagnostics = {}
+
+        if isinstance(getattr(error, "tool_name", None), str):
+            diagnostics["tool_name"] = error.tool_name
+
+        if hasattr(error, "finish_reason"):
+            finish_reason = error.finish_reason
+            if finish_reason is None or isinstance(finish_reason, str):
+                diagnostics["finish_reason"] = finish_reason
+
+        argument_length = getattr(error, "argument_length", None)
+        if type(argument_length) is int and argument_length >= 0:
+            diagnostics["argument_length"] = argument_length
+
+        error_position = getattr(error, "json_error_position", None)
+        if type(error_position) is int and error_position >= 0:
+            diagnostics["json_error_position"] = error_position
+
+        if diagnostics:
+            fields["error_diagnostics"] = diagnostics
+
+        self._write("model_error", **fields)
 
     def record_tool_event(self, *, event, task_id, tool_call, payload=None):
         self._write(

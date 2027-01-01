@@ -7,7 +7,7 @@ from rigby2d_agent.llm_client import (
     LLMRequest,
     ToolSpec,
 )
-from rigby2d_agent.openai_compatible import OpenAICompatibleClient
+from rigby2d_agent.openai_compatible import OpenAICompatibleClient, ToolArgumentsParseError
 from rigby2d_agent.provider_factory import (
     ProviderConfigurationError,
     build_model_router_from_env,
@@ -189,3 +189,32 @@ def test_provider_factory_rejects_empty_provider_configuration():
         build_model_router_from_env({
             "RIGBY_MODEL_ID": "qwen3-8b-canonical",
         })
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "tool_calls"])
+def test_truncated_tool_arguments_include_diagnostics(finish_reason):
+    client = make_client()
+
+    with pytest.raises(ToolArgumentsParseError) as exc_info:
+        client._parse_response({
+            "choices": [{
+                "message": {
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_truncated",
+                        "function": {
+                            "name": "read_tool_result",
+                            "arguments": '{"artifact_id":"abc","path":',
+                        },
+                    }],
+                },
+                "finish_reason": finish_reason,
+            }],
+        })
+
+    error = exc_info.value
+    assert error.tool_name == "read_tool_result"
+    assert error.finish_reason == finish_reason
+    assert error.argument_length == len('{"artifact_id":"abc","path":')
+    assert isinstance(error.json_error_position, int)
+    assert error.json_error_position >= 0

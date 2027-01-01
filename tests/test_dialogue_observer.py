@@ -82,6 +82,64 @@ def test_tool_arguments_and_payload_are_redacted(tmp_path):
     assert "secret-value" not in raw
 
 
+def test_model_error_records_structured_tool_parse_diagnostics(tmp_path):
+    from rigby2d_agent.openai_compatible import ToolArgumentsParseError
+
+    log = tmp_path / "errors.jsonl"
+    observer = DialogueObserver(log_path=str(log))
+
+    error = ToolArgumentsParseError(
+        tool_name="read_tool_result",
+        finish_reason="length",
+        argument_length=137,
+        json_error_position=136,
+    )
+
+    observer.record_model_error(
+        request_id="req-diagnostic",
+        phase="execution",
+        task_id="task-diagnostic",
+        tier="local",
+        provider="llama.cpp",
+        model_id="Qwen3-8B-Local",
+        duration_ms=1200,
+        error=error,
+    )
+
+    raw = log.read_text(encoding="utf-8")
+    record = json.loads(raw)
+
+    assert record["event"] == "model_error"
+    assert record["error_type"] == "ToolArgumentsParseError"
+    assert record["error_diagnostics"] == {
+        "tool_name": "read_tool_result",
+        "finish_reason": "length",
+        "argument_length": 137,
+        "json_error_position": 136,
+    }
+
+
+def test_normal_model_error_has_no_structured_diagnostics(tmp_path):
+    log = tmp_path / "errors.jsonl"
+    observer = DialogueObserver(log_path=str(log))
+
+    observer.record_model_error(
+        request_id="req-normal",
+        phase="execution",
+        task_id="task-normal",
+        tier="local",
+        provider="llama.cpp",
+        model_id="test-model",
+        duration_ms=100,
+        error=ValueError("ordinary error"),
+    )
+
+    record = json.loads(log.read_text(encoding="utf-8"))
+    assert record["error_type"] == "ValueError"
+    assert record["error"] == "ordinary error"
+    assert "error_diagnostics" not in record
+
+
 def test_observer_failure_does_not_raise(tmp_path):
     target = tmp_path / "occupied"
     target.write_text("file", encoding="utf-8")

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from rigby2d_agent.openai_compatible import ToolArgumentsParseError
 from rigby2d_agent.llm_client import (
     LLMMessage,
     LLMRequest,
@@ -318,20 +319,60 @@ class ToolExecutionLoop:
                     and not escalation_attempted
                     and not self.escalation_session.escalated):
                 request_tools = request_tools + (model_escalation_tool_spec(),)
-            request = LLMRequest(
-                messages=tuple(messages),
-                tools=request_tools,
-                temperature=self.temperature,
-                max_output_tokens=self.max_output_tokens,
-                phase='execution',
-                task_id=self.task_id,
-            )
+            # Recover once from malformed or truncated tool-call JSON.
+            # The failed response is never appended or dispatched.
+            for parse_attempt in range(2):
+                request = LLMRequest(
+                    messages=tuple(messages),
+                    tools=request_tools,
+                    temperature=self.temperature,
+                    max_output_tokens=self.max_output_tokens,
+                    phase='execution',
+                    task_id=self.task_id,
+                )
 
-            if self.escalation_session is None:
-                response = await self.llm_client.complete(request)
-            else:
-                response = await self.escalation_session.complete(request)
-            rounds += 1
+                try:
+                    if self.escalation_session is None:
+                        response = await self.llm_client.complete(request)
+                    else:
+                        response = await self.escalation_session.complete(request)
+                except ToolArgumentsParseError as exc:
+                    rounds += 1
+
+                    if parse_attempt == 1:
+                        diagnostic_parts = [
+                            f"tool={getattr(exc, 'tool_name', 'unknown')}",
+                            f"finish_reason={getattr(exc, 'finish_reason', None)}",
+                            f"argument_length={getattr(exc, 'argument_length', None)}",
+                            f"json_error_position={getattr(exc, 'json_error_position', None)}",
+                        ]
+                        return self._result(
+                            "incomplete",
+                            messages,
+                            rounds,
+                            calls,
+                            succeeded,
+                            failed,
+                            "Tool-call arguments could not be parsed after one recovery attempt. "
+                            + "; ".join(diagnostic_parts),
+                            getattr(exc, "finish_reason", None),
+                        )
+
+                    messages.append(
+                        LLMMessage(
+                            role="user",
+                            content=(
+                                "Your previous tool-call arguments were incomplete or invalid JSON "
+                                "and were not executed. Regenerate the complete tool call with "
+                                "valid JSON arguments. Do not assume the previous operation ran. "
+                                "Do not repeat any operation unless it is still required."
+                            ),
+                        )
+                    )
+                    continue
+
+                rounds += 1
+                break
 
             if not isinstance(response, LLMResponse):
                 raise ToolExecutionError(

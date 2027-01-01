@@ -17,6 +17,29 @@ from rigby2d_agent.llm_client import (
 from rigby2d_agent.model_router import ModelProviderError
 
 
+class ToolArgumentsParseError(ValueError):
+    """Tool arguments could not be decoded; includes safe parse diagnostics."""
+
+    def __init__(
+        self,
+        *,
+        tool_name: str,
+        finish_reason: str | None,
+        argument_length: int,
+        json_error_position: int,
+    ):
+        self.tool_name = tool_name
+        self.finish_reason = finish_reason
+        self.argument_length = argument_length
+        self.json_error_position = json_error_position
+        super().__init__(
+            f"Invalid JSON arguments for tool {tool_name!r} "
+            f"(finish_reason={finish_reason!r}, "
+            f"argument_length={argument_length}, "
+            f"json_error_position={json_error_position})."
+        )
+
+
 class OpenAICompatibleClient:
     """Adapter for OpenAI-compatible chat completion APIs."""
 
@@ -232,12 +255,20 @@ class OpenAICompatibleClient:
         if not isinstance(raw_message, Mapping):
             raise ValueError("Response message must be an object.")
 
+
+        finish_reason = choice.get("finish_reason")
+        if finish_reason is not None and not isinstance(
+            finish_reason, str
+        ):
+            raise ValueError("finish_reason must be a string or None.")
+
         content = raw_message.get("content")
 
         if content is not None and not isinstance(content, str):
             raise ValueError(
                 "Only text or null assistant content is supported."
             )
+
 
         raw_calls = raw_message.get("tool_calls", [])
         if raw_calls is None:
@@ -270,8 +301,11 @@ class OpenAICompatibleClient:
                 try:
                     arguments = json.loads(arguments)
                 except json.JSONDecodeError as exc:
-                    raise ValueError(
-                        f"Invalid JSON arguments for tool {name!r}."
+                    raise ToolArgumentsParseError(
+                        tool_name=name,
+                        finish_reason=finish_reason,
+                        argument_length=len(arguments),
+                        json_error_position=exc.pos,
                     ) from exc
 
             if not isinstance(arguments, Mapping):
@@ -292,12 +326,6 @@ class OpenAICompatibleClient:
             content=content,
             tool_calls=tuple(tool_calls),
         )
-
-        finish_reason = choice.get("finish_reason")
-        if finish_reason is not None and not isinstance(
-            finish_reason, str
-        ):
-            raise ValueError("finish_reason must be a string or None.")
 
         usage = data.get("usage")
         if usage is not None and not isinstance(usage, Mapping):
