@@ -893,17 +893,31 @@ async def test_read_tool_result_uses_local_store_without_mcp_call():
         },
     )
 
-    assert any(
-        tool.name == "read_tool_result"
-        for tool in llm.requests[1].tools
+    read_tool = next(
+        tool for tool in llm.requests[1].tools
+        if tool.name == "read_tool_result"
     )
-    assert any(
-        message.role == "tool"
-        and '"stored_result"' in message.content
-        and '"bones"' in message.content
-        and "36" in message.content
-        for message in result.messages
+    assert "next_offset" in read_tool.description
+    assert "numeric index" in read_tool.description
+    assert "partial reads" in read_tool.description
+
+    stored_message = next(
+        message for message in result.messages
+        if message.role == "tool"
+        and message.name == "inspect_project"
     )
+    assert '"stored_result"' in stored_message.content
+    assert "next_offset" in stored_message.content
+    assert "has_more" in stored_message.content
+    assert "incomplete evidence" in stored_message.content
+
+    read_message = next(
+        message for message in result.messages
+        if message.role == "tool"
+        and message.name == "read_tool_result"
+    )
+    assert '"bones"' in read_message.content
+    assert "36" in read_message.content
 
 @pytest.mark.asyncio
 async def test_read_tool_result_reads_local_store_without_mcp_call(tmp_path):
@@ -1108,3 +1122,80 @@ async def test_tool_argument_parse_error_stops_after_one_recovery():
         message.role == "assistant" and message.tool_calls
         for message in result.messages
     )
+
+
+@pytest.mark.asyncio
+async def test_truncated_summary_recovers_after_read_tool_failure():
+    class RecoverableReadStore:
+        def __init__(self):
+            self.read_count = 0
+
+        def put(self, **kwargs):
+            return {
+                "artifact_id": "a" * 64,
+                "task_id": kwargs["task_id"],
+                "step_id": kwargs["step_id"],
+                "tool_call_id": kwargs["tool_call_id"],
+                "tool_name": kwargs["tool_name"],
+                "sha256": "b" * 64,
+                "size_bytes": 512,
+                "top_level_keys": ["structuredContent"],
+            }
+
+        def read(self, task_id, artifact_id, **kwargs):
+            self.read_count += 1
+            if self.read_count == 1:
+                raise RuntimeError("Field path not found: 'content'")
+            return {"counts": {"bones": 36}}
+
+    bad_read = ToolCall(
+        id="read_bad",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": "a" * 64,
+            "path": "structuredContent.content",
+        },
+    )
+    good_read = ToolCall(
+        id="read_good",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": "a" * 64,
+            "path": "structuredContent",
+        },
+    )
+    truncated = LLMResponse(
+        message=LLMMessage(role="assistant", content=""),
+        finish_reason="length",
+    )
+
+    llm = FakeLLM([
+        assistant_tool(call("inspect_once")),
+        assistant_tool(bad_read),
+        assistant_tool(good_read),
+        truncated,
+        assistant_final("Inspection reports 36 bones."),
+    ])
+    mcp = FakeMCP()
+    store = RecoverableReadStore()
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        task_id="read-recovery-task",
+        step_id="inspect",
+        tool_result_store=store,
+    )
+
+    result = await loop.run("Inspect the project.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.final_message == "Inspection reports 36 bones."
+    assert result.tool_calls == 3
+    assert result.tool_calls_succeeded == 2
+    assert result.tool_calls_failed == 1
+    assert result.rounds == 5
+    assert len(mcp.calls) == 1
+    assert store.read_count == 2
+    assert llm.requests[-1].tools == ()

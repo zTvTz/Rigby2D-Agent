@@ -28,9 +28,13 @@ _RESULT_READ_TOOL = ToolSpec(
     name="read_tool_result",
     description=(
         "Read a previously stored MCP result by artifact_id. "
-        "Use path to select nested JSON fields; numeric path segments "
+        "Use path to select only the fields needed; numeric path segments "
         "select array elements. Arrays are paginated with offset and limit. "
-        "Each read is bounded by max_bytes. This does not execute an MCP operation."
+        "Each read is bounded by max_bytes. When has_more is true, continue "
+        "from the returned next_offset. If an array item exceeds the byte "
+        "budget, read its required nested fields using its numeric index. "
+        "Do not treat partial reads as complete results. This does not "
+        "execute an MCP operation."
     ),
     input_schema={
         "type": "object",
@@ -308,6 +312,7 @@ class ToolExecutionLoop:
         calls = 0
         succeeded = 0
         failed = 0
+        failed_non_read_calls = 0
 
         seen_ids = set()
         failed_fingerprints = set()
@@ -406,7 +411,7 @@ class ToolExecutionLoop:
                         response.finish_reason,
                     )
 
-                if succeeded <= 0 or failed > 0:
+                if succeeded <= 0 or failed_non_read_calls > 0:
                     return self._result(
                         "incomplete",
                         messages,
@@ -426,6 +431,14 @@ class ToolExecutionLoop:
                     "supported by those results. Provide the complete final "
                     "answer now."
                 )
+                if failed > failed_non_read_calls:
+                    recovery_instruction += (
+                        " One or more read_tool_result attempts failed. "
+                        "Use only successfully retrieved data. Explicitly "
+                        "identify fields that remain unavailable or "
+                        "unverified. A later successful read supersedes an "
+                        "earlier failed read only for the fields it returned."
+                    )
 
                 final_message = assistant_message.content
 
@@ -644,6 +657,8 @@ class ToolExecutionLoop:
 
                 if fingerprint in failed_fingerprints:
                     failed += 1
+                    if tool_call.name != "read_tool_result":
+                        failed_non_read_calls += 1
                     await self._emit_event("failed", tool_call)
                     messages.append(
                         self._tool_message(
@@ -772,9 +787,18 @@ class ToolExecutionLoop:
                                 "stored_result": manifest,
                                 "retrieval_tool": "read_tool_result",
                                 "retrieval_hint": (
-                                    "The complete result is saved. Use "
-                                    "read_tool_result with artifact_id and "
-                                    "a field path. Paginate arrays."
+                                    "The complete original result is saved; it has not been "
+                                    "truncated. Retrieve only the fields needed "
+                                    "using read_tool_result. For arrays, inspect "
+                                    "total, has_more and next_offset; when "
+                                    "has_more is true, continue from exactly "
+                                    "next_offset. If one array item exceeds the "
+                                    "byte budget, use its numeric index in path "
+                                    "to read smaller nested fields. Do not assume "
+                                    "an unread portion, failed read, or partial "
+                                    "page is complete. Do not invent missing "
+                                    "values; report incomplete evidence when "
+                                    "required data cannot be retrieved."
                                 ),
                             }
                         else:
@@ -796,6 +820,8 @@ class ToolExecutionLoop:
                 except ToolPermissionError as exc:
                     failed_fingerprints.add(fingerprint)
                     failed += 1
+                    if tool_call.name != "read_tool_result":
+                        failed_non_read_calls += 1
                     await self._emit_event("failed", tool_call)
                     messages.append(
                         self._tool_message(
@@ -807,6 +833,8 @@ class ToolExecutionLoop:
                 except ToolValidationError as exc:
                     failed_fingerprints.add(fingerprint)
                     failed += 1
+                    if tool_call.name != "read_tool_result":
+                        failed_non_read_calls += 1
                     await self._emit_event("failed", tool_call)
 
                     messages.append(
@@ -822,6 +850,8 @@ class ToolExecutionLoop:
                 except Exception as exc:
                     failed_fingerprints.add(fingerprint)
                     failed += 1
+                    if tool_call.name != "read_tool_result":
+                        failed_non_read_calls += 1
                     await self._emit_event("failed", tool_call)
 
                     error_type = (
