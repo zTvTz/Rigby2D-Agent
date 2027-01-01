@@ -20,10 +20,36 @@ from rigby2d_agent.tool_validator import (
 )
 from .model_escalation import (MODEL_ESCALATION_TOOL_NAME, ModelEscalationRequest, model_escalation_tool_spec)
 from .model_escalation_session import ModelEscalationSession
+from .tool_result_store import ToolResultStore
+
+
+_RESULT_READ_TOOL = ToolSpec(
+    name="read_tool_result",
+    description=(
+        "Read a previously stored MCP result by artifact_id. "
+        "Use path to select a JSON object field. Arrays are paginated "
+        "with offset and limit. This does not execute an MCP operation."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "artifact_id": {"type": "string"},
+            "path": {"type": "string"},
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+        },
+        "required": ["artifact_id"],
+        "additionalProperties": False,
+    },
+)
 
 
 class ToolExecutionError(Exception):
     """Raised when the execution loop receives an invalid response."""
+
+
+class ToolResultPersistenceError(ToolExecutionError):
+    """MCP tool completed, but its result could not be persisted."""
 
 
 class ToolPermissionError(ToolExecutionError):
@@ -42,6 +68,7 @@ class ToolExecutionResult:
     tool_calls_succeeded: int
     tool_calls_failed: int
     finish_reason: str | None = None
+    artifact_manifests: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def acceptance_required(self) -> bool:
@@ -68,6 +95,8 @@ class ToolExecutionLoop:
         escalation_session: ModelEscalationSession | None = None,
         task_id: str | None = None,
         escalation_before_accept: Callable[[ModelEscalationRequest, str], None] | None = None,
+        tool_result_store: ToolResultStore | None = None,
+        step_id: str | None = None,
     ):
         if not callable(getattr(llm_client, "complete", None)):
             raise TypeError("llm_client must implement complete().")
@@ -118,6 +147,18 @@ class ToolExecutionLoop:
         self.escalation_session = escalation_session
         self.task_id = task_id
         self.escalation_before_accept = escalation_before_accept
+        if tool_result_store is not None:
+            if not callable(getattr(tool_result_store, "put", None)):
+                raise TypeError("tool_result_store.put is required.")
+            if not callable(getattr(tool_result_store, "read", None)):
+                raise TypeError("tool_result_store.read is required.")
+            if not self.task_id or not step_id:
+                raise ValueError(
+                    "tool_result_store requires task_id and step_id."
+                )
+        self.tool_result_store = tool_result_store
+        self.step_id = step_id
+        self._artifact_manifests = []
 
         self.tools = tuple(
             ToolSpec(
@@ -213,6 +254,9 @@ class ToolExecutionLoop:
             tool_calls_succeeded=succeeded,
             tool_calls_failed=failed,
             finish_reason=finish_reason,
+            artifact_manifests=tuple(
+                dict(item) for item in self._artifact_manifests
+            ),
         )
 
     async def _emit_event(
@@ -256,6 +300,7 @@ class ToolExecutionLoop:
             LLMMessage(role="user", content=task),
         ]
 
+        self._artifact_manifests = []
         rounds = 0
         calls = 0
         succeeded = 0
@@ -267,10 +312,12 @@ class ToolExecutionLoop:
 
         for _ in range(self.max_rounds):
             request_tools = self.tools
+            if self.tool_result_store is not None:
+                request_tools = request_tools + (_RESULT_READ_TOOL,)
             if (self.escalation_session is not None
                     and not escalation_attempted
                     and not self.escalation_session.escalated):
-                request_tools = self.tools + (model_escalation_tool_spec(),)
+                request_tools = request_tools + (model_escalation_tool_spec(),)
             request = LLMRequest(
                 messages=tuple(messages),
                 tools=request_tools,
@@ -571,75 +618,136 @@ class ToolExecutionLoop:
                     continue
 
                 try:
-                    self.validator.validate_call(tool_call)
-
-                    # Use the authoritative current runtime definition.
-                    try:
-                        runtime_tool = self.mcp_runtime.get_tool(tool_call.name)
-                    except Exception as exc:
-                        raise ToolPermissionError(
-                            f"Unable to verify permissions for {tool_call.name!r}: "
-                            f"{type(exc).__name__}: {exc}"
-                        ) from exc
-
-                    if not isinstance(runtime_tool, Mapping):
-                        raise ToolPermissionError("Runtime tool definition is not a mapping.")
-                    if runtime_tool.get("name") != tool_call.name:
-                        raise ToolPermissionError("Runtime tool definition name mismatch.")
-
-                    expected_schema = self._schemas_by_name.get(tool_call.name)
-                    runtime_schema = runtime_tool.get("inputSchema")
-                    if (
-                        not isinstance(expected_schema, Mapping)
-                        or not isinstance(runtime_schema, Mapping)
-                        or runtime_schema != expected_schema
-                    ):
-                        raise ToolExecutionError(
-                            f"Runtime schema missing or drift detected for "
-                            f"{tool_call.name!r}; tool execution was blocked."
-                        )
-
-                    if not self._permission_allowed(
-                        runtime_tool,
-                        allow_project_edits=self.allow_project_edits,
-                        allow_destructive_actions=self.allow_destructive_actions,
-                    ):
-                        raise ToolPermissionError(
-                            f"Permission denied for tool {tool_call.name!r}: "
-                            "tool is not trusted by the local permission policy or required permissions are disabled."
-                        )
-
-                    if isinstance(self.mcp_runtime, MCPRuntime):
-                        result = await self.mcp_runtime.call_tool(
-                            tool_call.name,
-                            dict(tool_call.arguments),
-                            expected_schema=expected_schema,
-                        )
+                    if tool_call.name == "read_tool_result":
+                        if self.tool_result_store is None:
+                            raise ToolExecutionError(
+                                "Stored-result retrieval is unavailable."
+                            )
+                        arguments = tool_call.arguments
+                        if not isinstance(arguments, Mapping):
+                            raise ToolExecutionError(
+                                "read_tool_result arguments must be an object."
+                            )
+                        arguments = dict(arguments)
+                        artifact_id = arguments.get("artifact_id")
+                        if not isinstance(artifact_id, str) or not artifact_id:
+                            raise ToolExecutionError(
+                                "read_tool_result requires artifact_id."
+                            )
+                        payload = {
+                            "ok": True,
+                            "stored_result": self.tool_result_store.read(
+                                self.task_id,
+                                artifact_id,
+                                path=arguments.get("path", ""),
+                                offset=arguments.get("offset", 0),
+                                limit=arguments.get("limit", 100),
+                            ),
+                        }
                     else:
-                        result = await self.mcp_runtime.call_tool(
-                            tool_call.name,
-                            dict(tool_call.arguments),
-                        )
+                        self.validator.validate_call(tool_call)
 
-                    if not isinstance(result, Mapping):
-                        raise ToolExecutionError(
-                            "MCP call_tool() must return a mapping."
-                        )
+                        # Use the authoritative current runtime definition.
+                        try:
+                            runtime_tool = self.mcp_runtime.get_tool(tool_call.name)
+                        except Exception as exc:
+                            raise ToolPermissionError(
+                                f"Unable to verify permissions for {tool_call.name!r}: "
+                                f"{type(exc).__name__}: {exc}"
+                            ) from exc
 
-                    if result.get("isError"):
-                        raise MCPRuntimeError(
-                            self._serialize(result)
-                        )
+                        if not isinstance(runtime_tool, Mapping):
+                            raise ToolPermissionError("Runtime tool definition is not a mapping.")
+                        if runtime_tool.get("name") != tool_call.name:
+                            raise ToolPermissionError("Runtime tool definition name mismatch.")
 
-                    payload = {
-                        "ok": True,
-                        "result": result,
-                    }
+                        expected_schema = self._schemas_by_name.get(tool_call.name)
+                        runtime_schema = runtime_tool.get("inputSchema")
+                        if (
+                            not isinstance(expected_schema, Mapping)
+                            or not isinstance(runtime_schema, Mapping)
+                            or runtime_schema != expected_schema
+                        ):
+                            raise ToolExecutionError(
+                                f"Runtime schema missing or drift detected for "
+                                f"{tool_call.name!r}; tool execution was blocked."
+                            )
+
+                        if not self._permission_allowed(
+                            runtime_tool,
+                            allow_project_edits=self.allow_project_edits,
+                            allow_destructive_actions=self.allow_destructive_actions,
+                        ):
+                            raise ToolPermissionError(
+                                f"Permission denied for tool {tool_call.name!r}: "
+                                "tool is not trusted by the local permission policy or required permissions are disabled."
+                            )
+
+                        if isinstance(self.mcp_runtime, MCPRuntime):
+                            result = await self.mcp_runtime.call_tool(
+                                tool_call.name,
+                                dict(tool_call.arguments),
+                                expected_schema=expected_schema,
+                            )
+                        else:
+                            result = await self.mcp_runtime.call_tool(
+                                tool_call.name,
+                                dict(tool_call.arguments),
+                            )
+
+                        if not isinstance(result, Mapping):
+                            raise ToolExecutionError(
+                                "MCP call_tool() must return a mapping."
+                            )
+
+                        if result.get("isError"):
+                            raise MCPRuntimeError(
+                                self._serialize(result)
+                            )
+
+                        if self.tool_result_store is not None:
+                            try:
+                                manifest = self.tool_result_store.put(
+                                    task_id=self.task_id,
+                                    step_id=self.step_id,
+                                    tool_call_id=tool_call.id,
+                                    tool_name=tool_call.name,
+                                    result=result,
+                                )
+                            except Exception as exc:
+                                raise ToolResultPersistenceError(
+                                    f"MCP tool {tool_call.name!r} "
+                                    f"(call_id={tool_call.id!r}) completed, "
+                                    f"but result persistence failed: "
+                                    f"{type(exc).__name__}: {exc}"
+                                ) from exc
+
+                            self._artifact_manifests.append(manifest)
+                            payload = {
+                                "ok": True,
+                                "stored_result": manifest,
+                                "retrieval_tool": "read_tool_result",
+                                "retrieval_hint": (
+                                    "The complete result is saved. Use "
+                                    "read_tool_result with artifact_id and "
+                                    "a field path. Paginate arrays."
+                                ),
+                            }
+                        else:
+                            payload = {
+                                "ok": True,
+                                "result": result,
+                            }
 
                     messages.append(
                         self._tool_message(tool_call, payload)
                     )
                     succeeded += 1
+
+                except ToolResultPersistenceError:
+                    # The MCP operation may already have succeeded.
+                    # Do not classify it as a normal tool failure or retry it.
+                    raise
 
                 except ToolPermissionError as exc:
                     failed_fingerprints.add(fingerprint)

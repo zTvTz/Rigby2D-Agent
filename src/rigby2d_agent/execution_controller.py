@@ -6,13 +6,15 @@ import asyncio
 
 import json
 import uuid
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from .task_understanding import TaskDefinition
 from .dynamic_planner import ExecutionPlan
-from .tool_execution_loop import ToolExecutionLoop
+from .tool_execution_loop import ToolExecutionLoop, ToolResultPersistenceError
 from .task_state import TaskStateStore
+from .tool_result_store import ToolResultStore
 from .tool_permissions import is_tool_permitted
 import threading
 
@@ -109,6 +111,7 @@ class ExecutionController:
         execution_loop_factory: Callable[..., Any] | None = None,
         task_state_store: TaskStateStore | None = None,
         handoff_store: Any = None,
+        tool_result_store: ToolResultStore | None = None,
     ):
         if not callable(getattr(llm_client, "complete", None)):
             raise ExecutionControllerError("llm_client.complete is required.")
@@ -180,6 +183,20 @@ class ExecutionController:
                     )
 
         self.task_state_store = task_state_store
+        if tool_result_store is not None:
+            if not callable(getattr(tool_result_store, "put", None)):
+                raise ExecutionControllerError(
+                    "tool_result_store.put is required."
+                )
+            if not callable(getattr(tool_result_store, "read", None)):
+                raise ExecutionControllerError(
+                    "tool_result_store.read is required."
+                )
+        elif task_state_store is not None:
+            tool_result_store = ToolResultStore(
+                Path(task_state_store.directory).parent / "tool_results"
+            )
+        self.tool_result_store = tool_result_store
         if handoff_store is not None:
             if task_state_store is None:
                 raise ExecutionControllerError(
@@ -265,6 +282,7 @@ class ExecutionController:
         escalation_session=None,
         task_id=None,
         escalation_before_accept=None,
+        step_id=None,
     ):
         options = {
             "llm_client": self.llm_client,
@@ -277,6 +295,11 @@ class ExecutionController:
             "allow_project_edits": self.allow_project_edits,
             "allow_destructive_actions": self.allow_destructive_actions,
         }
+        if task_id is not None:
+            options["task_id"] = task_id
+        if self.tool_result_store is not None:
+            options["tool_result_store"] = self.tool_result_store
+            options["step_id"] = step_id
         if event_callback is not None:
             options["event_callback"] = event_callback
         if escalation_session is not None:
@@ -959,8 +982,9 @@ class ExecutionController:
                 loop = self._make_loop(
                     retrieval,
                     event_callback=event_callback,
-                           escalation_session=escalation_session,
-                           task_id=task_id,
+                    escalation_session=escalation_session,
+                    task_id=task_id,
+                    step_id=step.step_id,
                 )
 
                 completed_context = [
@@ -1465,6 +1489,7 @@ class ExecutionController:
                                escalation_session=escalation_session,
                                task_id=task_id,
                                escalation_before_accept=escalation_before_accept,
+                        step_id=step.step_id,
                     )
                     completed_context = [
                         {
@@ -1489,6 +1514,9 @@ class ExecutionController:
                         "tool_calls_failed": result.tool_calls_failed,
                         "final_message": result.final_message or "",
                         "finish_reason": result.finish_reason,
+                        "artifact_manifests": [
+                            dict(item) for item in (getattr(result, 'artifact_manifests', ()) or ())
+                        ],
                     })
                     total_tool_calls += result.tool_calls
 
@@ -1509,6 +1537,10 @@ class ExecutionController:
                                     "tool_calls": result.tool_calls,
                                     "tool_calls_succeeded": result.tool_calls_succeeded,
                                     "tool_calls_failed": result.tool_calls_failed,
+                                    "artifact_manifests": [
+                                        dict(item)
+                                        for item in (getattr(result, 'artifact_manifests', ()) or ())
+                                    ],
                                 },
                                 final_message=result.final_message,
                                 tool_calls=result.tool_calls,
@@ -1566,6 +1598,84 @@ class ExecutionController:
                         reports, verification, replans, total_tool_calls,
                         errors, warnings,
                     )
+                except ToolResultPersistenceError as exc:
+                    persistence_error = (
+                        f"Step {step.step_id}: {type(exc).__name__}: {exc}. "
+                        "The MCP operation may already have executed, but its "
+                        "result was not persisted. The outcome is unknown. "
+                        "Automatic replay and replanning are prohibited; "
+                        "manual inspection is required."
+                    )
+
+                    if persisted:
+                        try:
+                            latest = self.task_state_store.load(task_id)
+                            current_step = next(
+                                item for item in latest.steps
+                                if item["step_id"] == step.step_id
+                            )
+                            step_record["tool_calls"] = current_step["tool_calls"]
+                            step_record["tool_calls_succeeded"] = (
+                                current_step["tool_calls_succeeded"]
+                            )
+                            step_record["tool_calls_failed"] = (
+                                current_step["tool_calls_failed"]
+                            )
+                            total_tool_calls = max(
+                                total_tool_calls,
+                                sum(item["tool_calls"] for item in latest.steps),
+                            )
+
+                            if current_step["status"] in {"ready", "running"}:
+                                self.task_state_store.transition_step(
+                                    task_id,
+                                    step.step_id,
+                                    "blocked",
+                                    error=persistence_error,
+                                    expected_revision=latest.revision,
+                                )
+                        except Exception as state_exc:
+                            warnings.append(
+                                "Could not persist blocked step state after "
+                                "tool-result persistence failure: "
+                                f"{type(state_exc).__name__}: {state_exc}"
+                            )
+
+                        try:
+                            latest = self.task_state_store.load(task_id)
+                            if latest.status == "executing":
+                                self.task_state_store.transition_task(
+                                    task_id,
+                                    "blocked",
+                                    execution_status=(
+                                        "tool_result_persistence_failed_unknown_outcome"
+                                    ),
+                                    expected_revision=latest.revision,
+                                )
+                        except Exception as state_exc:
+                            warnings.append(
+                                "Could not persist blocked task state after "
+                                "tool-result persistence failure: "
+                                f"{type(state_exc).__name__}: {state_exc}"
+                            )
+
+                    step_record["status"] = "blocked"
+                    step_record["error"] = persistence_error
+                    reports.append(step_record)
+                    errors.append(persistence_error)
+
+                    return make_report(
+                        "blocked",
+                        "tool_result_persistence_failed_unknown_outcome",
+                        definition,
+                        plan,
+                        reports,
+                        verification,
+                        replans,
+                        total_tool_calls,
+                        errors,
+                        warnings,
+                    )
                 except Exception as exc:
                     if persisted:
                         try:
@@ -1573,6 +1683,17 @@ class ExecutionController:
                             current_step = next(
                                 item for item in latest.steps
                                 if item["step_id"] == step.step_id
+                            )
+                            step_record["tool_calls"] = current_step["tool_calls"]
+                            step_record["tool_calls_succeeded"] = (
+                                current_step["tool_calls_succeeded"]
+                            )
+                            step_record["tool_calls_failed"] = (
+                                current_step["tool_calls_failed"]
+                            )
+                            total_tool_calls = max(
+                                total_tool_calls,
+                                sum(item["tool_calls"] for item in latest.steps),
                             )
                             if current_step["status"] in {"ready", "running"}:
                                 state = self.task_state_store.transition_step(
