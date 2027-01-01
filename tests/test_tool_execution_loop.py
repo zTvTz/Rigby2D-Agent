@@ -7,6 +7,7 @@ from rigby2d_agent.llm_client import (
 )
 from rigby2d_agent.tool_execution_loop import (
     ToolExecutionError,
+    ToolResultPersistenceError,
     ToolExecutionLoop,
 )
 
@@ -781,3 +782,37 @@ async def test_mcp_is_error_result_blocks_repeated_operation_with_new_call_id():
 
     # The second semantic duplicate is blocked before another MCP call.
     assert '"repeated_failure_blocked":true' in tool_messages[1].content
+
+
+@pytest.mark.asyncio
+async def test_result_persistence_failure_stops_loop_without_retry():
+    class FailingStore:
+        def put(self, **kwargs):
+            raise OSError("disk unavailable")
+
+        def read(self, **kwargs):
+            raise AssertionError("Unexpected result read.")
+
+    llm = FakeLLM([assistant_tool(call())])
+    mcp = FakeMCP()
+    events = []
+
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        task_id="persistence-failure-task",
+        step_id="inspect",
+        tool_result_store=FailingStore(),
+        event_callback=lambda event, tool_call: events.append(event),
+    )
+
+    with pytest.raises(
+        ToolResultPersistenceError,
+        match="disk unavailable",
+    ):
+        await loop.run("Inspect.", "Expert.")
+
+    assert len(mcp.calls) == 1
+    assert len(llm.requests) == 1
+    assert events == ["started"]

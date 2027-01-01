@@ -1270,12 +1270,16 @@ class ExecutionController:
             }.get(report.status)
 
             if target is not None:
-                current = self.task_state_store.transition_task(
-                    task_id,
-                    target,
-                    execution_status=report.execution_status,
-                    expected_revision=state_revision,
-                )
+                current = self.task_state_store.load(task_id)
+
+                if current.status != target:
+                    current = self.task_state_store.transition_task(
+                        task_id,
+                        target,
+                        execution_status=report.execution_status,
+                        expected_revision=current.revision,
+                    )
+
                 state_revision = current.revision
 
             return report

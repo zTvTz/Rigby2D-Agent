@@ -5,6 +5,7 @@ import json
 import pytest
 
 from rigby2d_agent.task_understanding import TaskDefinition
+from rigby2d_agent.tool_execution_loop import ToolResultPersistenceError
 from rigby2d_agent.dynamic_planner import ExecutionPlan, PlanStep
 from rigby2d_agent.execution_controller import (
     ExecutionController,
@@ -1409,3 +1410,56 @@ def test_v33d_completed_step_handoff_is_reconciled_without_replay(tmp_path):
     final_state = store.load(task_id)
     first = next(item for item in final_state.steps if item["step_id"] == "first")
     assert first["status"] == "completed"
+
+
+def test_tool_result_persistence_failure_blocks_task_without_replanning(tmp_path):
+    task_id = "result-persistence-failure-task"
+    state_store = TaskStateStore(tmp_path)
+    planner = FakePlanner()
+
+    class PersistenceFailureLoop:
+        def __init__(self, options):
+            self.options = options
+
+        async def run(self, task, system_prompt):
+            callback = self.options["event_callback"]
+            await callback("started", object())
+            raise ToolResultPersistenceError("disk unavailable")
+
+    loops = []
+
+    def factory(**options):
+        loop = PersistenceFailureLoop(options)
+        loops.append(loop)
+        return loop
+
+    instance, _ = controller(
+        planner=planner,
+        factory=factory,
+        task_state_store=state_store,
+    )
+
+    report = run(instance.run(make_task(), task_id=task_id))
+    persisted = state_store.load(task_id)
+    step = next(
+        item for item in persisted.steps
+        if item["step_id"] == "inspect"
+    )
+
+    assert report.status == "blocked"
+    assert report.execution_status == (
+        "tool_result_persistence_failed_unknown_outcome"
+    )
+
+    assert persisted.status == "blocked"
+    assert persisted.execution_status == (
+        "tool_result_persistence_failed_unknown_outcome"
+    )
+
+    assert step["status"] == "blocked"
+    assert step["tool_calls"] == 1
+    assert step["tool_calls_succeeded"] == 0
+    assert step["tool_calls_failed"] == 0
+
+    assert planner.replan_calls == []
+    assert len(loops) == 1
