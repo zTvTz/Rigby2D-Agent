@@ -28,8 +28,9 @@ _RESULT_READ_TOOL = ToolSpec(
     name="read_tool_result",
     description=(
         "Read a previously stored MCP result by artifact_id. "
-        "Use path to select a JSON object field. Arrays are paginated "
-        "with offset and limit. This does not execute an MCP operation."
+        "Use path to select nested JSON fields; numeric path segments "
+        "select array elements. Arrays are paginated with offset and limit. "
+        "Each read is bounded by max_bytes. This does not execute an MCP operation."
     ),
     input_schema={
         "type": "object",
@@ -38,6 +39,7 @@ _RESULT_READ_TOOL = ToolSpec(
             "path": {"type": "string"},
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            "max_bytes": {"type": "integer", "minimum": 256, "maximum": 8192},
         },
         "required": ["artifact_id"],
         "additionalProperties": False,
@@ -683,6 +685,7 @@ class ToolExecutionLoop:
                                 path=arguments.get("path", ""),
                                 offset=arguments.get("offset", 0),
                                 limit=arguments.get("limit", 100),
+                                max_bytes=arguments.get("max_bytes", 8192),
                             ),
                         }
                     else:

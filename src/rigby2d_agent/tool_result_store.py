@@ -1,4 +1,4 @@
-﻿"""Durable storage for complete MCP tool results."""
+"""Durable storage for complete MCP tool results."""
 
 from __future__ import annotations
 
@@ -204,40 +204,94 @@ class ToolResultStore:
         path: str = "",
         offset: int = 0,
         limit: int = 100,
+        max_bytes: int = 8192,
     ) -> dict[str, Any]:
-        """Read a field path; paginate list values instead of returning all rows."""
+        """Read bounded JSON data; paginate arrays by item count and bytes."""
         if not isinstance(path, str):
             raise ToolResultStoreError("path must be a string.")
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ToolResultStoreError("offset must be a non-negative integer.")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
-            raise ToolResultStoreError("limit must be between 1 and 500.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ToolResultStoreError("limit must be between 1 and 100.")
+        if (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or not 256 <= max_bytes <= 8192
+        ):
+            raise ToolResultStoreError("max_bytes must be between 256 and 8192.")
 
         value: Any = self.get(task_id, artifact_id)
         if path:
             for part in path.split("."):
-                if not part or not isinstance(value, Mapping) or part not in value:
+                if not part:
+                    raise ToolResultStoreError("Field path contains an empty segment.")
+
+                if isinstance(value, Mapping) and part in value:
+                    value = value[part]
+                elif isinstance(value, list) and part.isdigit():
+                    index = int(part)
+                    if index >= len(value):
+                        raise ToolResultStoreError(
+                            f"Array index out of range: {index}"
+                        )
+                    value = value[index]
+                else:
                     raise ToolResultStoreError(
-                        f"Field path not found or not an object key: {part!r}"
+                        f"Field path not found: {part!r}"
                     )
-                value = value[part]
 
         if isinstance(value, list):
+            items = []
+            used_bytes = 2
+            next_index = offset
+
+            while next_index < len(value) and len(items) < limit:
+                item = value[next_index]
+                item_bytes = len(_encode(item))
+                separator_bytes = 1 if items else 0
+
+                if used_bytes + separator_bytes + item_bytes > max_bytes:
+                    if not items:
+                        raise ToolResultStoreError(
+                            f"Array item at offset {next_index} exceeds the "
+                            f"{max_bytes}-byte read budget. Read a smaller "
+                            "nested field using its numeric array index."
+                        )
+                    break
+
+                items.append(item)
+                used_bytes += separator_bytes + item_bytes
+                next_index += 1
+
+            has_more = next_index < len(value)
             return {
                 "artifact_id": artifact_id,
                 "path": path,
                 "total": len(value),
                 "offset": offset,
                 "limit": limit,
-                "items": value[offset:offset + limit],
+                "returned": len(items),
+                "next_offset": next_index if has_more else None,
+                "has_more": has_more,
+                "serialized_bytes": used_bytes,
+                "items": items,
             }
 
         if offset != 0:
             raise ToolResultStoreError("offset is only valid for list values.")
 
+        value_bytes = len(_encode(value))
+        if value_bytes > max_bytes:
+            raise ToolResultStoreError(
+                f"Value at path {path!r} is {value_bytes} bytes, exceeding "
+                f"the {max_bytes}-byte read budget. Read a smaller nested "
+                "field using path."
+            )
+
         return {
             "artifact_id": artifact_id,
             "path": path,
+            "serialized_bytes": value_bytes,
             "value": value,
         }
 

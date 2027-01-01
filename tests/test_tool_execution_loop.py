@@ -1,4 +1,4 @@
-﻿import pytest
+import pytest
 
 from rigby2d_agent.llm_client import (
     LLMMessage,
@@ -885,7 +885,12 @@ async def test_read_tool_result_uses_local_store_without_mcp_call():
     assert store.read_calls[0] == (
         "local-read-test",
         "a" * 64,
-        {"path": "details", "offset": 0, "limit": 50},
+        {
+            "path": "details",
+            "offset": 0,
+            "limit": 50,
+            "max_bytes": 8192,
+        },
     )
 
     assert any(

@@ -1,4 +1,4 @@
-﻿import json
+import json
 
 import pytest
 
@@ -240,3 +240,96 @@ def test_task_metadata_tampering_is_rejected(tmp_path):
 
     with pytest.raises(ToolResultStoreError, match="task_id mismatch"):
         store.get("task-metadata", manifest["artifact_id"])
+
+
+def test_read_enforces_serialized_byte_budget_and_returns_next_offset(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-byte-page",
+        step_id="inspect",
+        tool_call_id="call-byte-page",
+        tool_name="inspect_project",
+        result={"items": [{"text": "a" * 100}, {"text": "b" * 100}, {"text": "c" * 100}]},
+    )
+
+    page = store.read(
+        "task-byte-page", manifest["artifact_id"],
+        path="items", limit=100, max_bytes=256,
+    )
+    assert page["returned"] == 2
+    assert page["next_offset"] == 2
+    assert page["has_more"] is True
+    assert page["serialized_bytes"] <= 256
+
+    next_page = store.read(
+        "task-byte-page", manifest["artifact_id"],
+        path="items", offset=page["next_offset"],
+        limit=100, max_bytes=256,
+    )
+    assert next_page["items"] == [{"text": "c" * 100}]
+    assert next_page["next_offset"] is None
+    assert next_page["has_more"] is False
+
+
+def test_read_can_descend_into_oversized_array_items(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-large-item",
+        step_id="inspect",
+        tool_call_id="call-large-item",
+        tool_name="inspect_project",
+        result={"items": [{"nested": {"text": "x" * 1000}}]},
+    )
+
+    with pytest.raises(ToolResultStoreError, match="Array item.*exceeds"):
+        store.read(
+            "task-large-item", manifest["artifact_id"],
+            path="items", max_bytes=256,
+        )
+
+    nested = store.read(
+        "task-large-item", manifest["artifact_id"],
+        path="items.0.nested.text", max_bytes=2048,
+    )
+    assert nested["value"] == "x" * 1000
+
+
+def test_read_rejects_oversized_object_without_truncating(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-large-object",
+        step_id="inspect",
+        tool_call_id="call-large-object",
+        tool_name="inspect_project",
+        result={"large": {"text": "x" * 1000}},
+    )
+
+    with pytest.raises(ToolResultStoreError, match="exceeding"):
+        store.read(
+            "task-large-object", manifest["artifact_id"],
+            path="large", max_bytes=256,
+        )
+
+    smaller = store.read(
+        "task-large-object", manifest["artifact_id"],
+        path="large.text", max_bytes=2048,
+    )
+    assert smaller["value"] == "x" * 1000
+
+
+@pytest.mark.parametrize("max_bytes", [True, 0, 255, 8193, 1.5])
+def test_read_rejects_invalid_byte_budgets(tmp_path, max_bytes):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="task-invalid-byte-budget",
+        step_id="inspect",
+        tool_call_id="call-invalid-byte-budget",
+        tool_name="inspect_project",
+        result={"value": "ok"},
+    )
+
+    with pytest.raises(ToolResultStoreError, match="max_bytes"):
+        store.read(
+            "task-invalid-byte-budget", manifest["artifact_id"],
+            max_bytes=max_bytes,
+        )
