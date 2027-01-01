@@ -50,12 +50,13 @@ class FakeLLM:
         return self.response
 
 
-def make_response(content):
+def make_response(content, finish_reason=None):
     return LLMResponse(
         message=LLMMessage(
             role="assistant",
             content=content,
-        )
+        ),
+        finish_reason=finish_reason,
     )
 
 
@@ -114,6 +115,45 @@ def test_malformed_json_is_rejected():
 
     with pytest.raises(TaskUnderstandingError, match="strict valid JSON"):
         run_understanding(client)
+
+
+def test_truncated_response_is_rejected_before_json_parsing():
+    content = json.dumps(make_payload())
+    client = FakeLLM(
+        response=make_response(content, finish_reason="length")
+    )
+
+    with pytest.raises(TaskUnderstandingError, match="truncated"):
+        run_understanding(client)
+
+    assert len(client.requests) == 3
+    assert all(
+        "regenerate the entire task definition" in request.messages[-1].content
+        for request in client.requests[1:]
+    )
+
+
+def test_truncated_response_recovers_and_returns_task_definition():
+    class SequenceLLM(FakeLLM):
+        def __init__(self, responses):
+            super().__init__()
+            self.responses = list(responses)
+
+        async def complete(self, request):
+            self.requests.append(request)
+            return self.responses.pop(0)
+
+    client = SequenceLLM([
+        make_response('{"partial":', finish_reason="length"),
+        make_response(json.dumps(make_payload())),
+    ])
+
+    result = run_understanding(client)
+
+    assert isinstance(result, TaskDefinition)
+    assert result.goal == "Inspect the project and report its structure."
+    assert result.allowed_operations == ("inspect",)
+    assert len(client.requests) == 2
 
 
 def test_markdown_code_fence_is_rejected():

@@ -407,6 +407,165 @@ async def test_length_finish_reason_is_incomplete():
     assert result.final_message == "Partial output"
 
 
+@pytest.mark.asyncio
+async def test_truncated_response_with_tool_calls_never_executes_any_tool():
+    truncated = LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content="Partial tool request",
+            tool_calls=(call(),),
+        ),
+        finish_reason="length",
+    )
+    llm = FakeLLM([truncated])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "incomplete"
+    assert result.finish_reason == "length"
+    assert result.tool_calls == 0
+    assert result.tool_calls_succeeded == 0
+    assert result.tool_calls_failed == 0
+    assert mcp.calls == []
+    assert len(result.messages) >= 2
+    assert result.messages[-1].tool_calls == (call(),)
+
+
+@pytest.mark.asyncio
+async def test_truncated_final_summary_recovers_without_repeating_tool():
+    truncated = LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content="Partial project summary",
+        ),
+        finish_reason="length",
+    )
+
+    llm = FakeLLM([
+        assistant_tool(call()),
+        truncated,
+        assistant_final("Project inspection completed successfully."),
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.final_message == "Project inspection completed successfully."
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 1
+    assert result.tool_calls_failed == 0
+    assert result.rounds == 3
+    assert len(mcp.calls) == 1
+
+    recovery_request = llm.requests[2]
+    assert recovery_request.tools == ()
+    assert any(
+        message.role == "tool"
+        for message in recovery_request.messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_truncated_summary_recovery_stops_after_two_attempts():
+    truncated = LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content="Still partial",
+        ),
+        finish_reason="length",
+    )
+
+    llm = FakeLLM([
+        assistant_tool(call()),
+        truncated,
+        truncated,
+        truncated,
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "incomplete"
+    assert result.finish_reason == "length"
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 1
+    assert result.tool_calls_failed == 0
+    assert result.rounds == 4
+    assert len(llm.requests) == 4
+    assert llm.requests[2].tools == ()
+    assert llm.requests[3].tools == ()
+    assert len(mcp.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_summary_recovery_never_executes_unexpected_tool_calls():
+    truncated = LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content="Partial summary",
+        ),
+        finish_reason="length",
+    )
+    unexpected_call = LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content="Unexpected tool request",
+            tool_calls=(call("recovery_call"),),
+        ),
+        finish_reason="tool_calls",
+    )
+
+    llm = FakeLLM([
+        assistant_tool(call()),
+        truncated,
+        unexpected_call,
+    ])
+    mcp = FakeMCP()
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "incomplete"
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 1
+    assert result.rounds == 3
+    assert len(mcp.calls) == 1
+    assert llm.requests[2].tools == ()
+
+
+@pytest.mark.asyncio
+async def test_truncated_summary_is_not_recovered_when_tool_execution_failed():
+    truncated = LLMResponse(
+        message=LLMMessage(
+            role="assistant",
+            content="Partial summary",
+        ),
+        finish_reason="length",
+    )
+
+    llm = FakeLLM([
+        assistant_tool(call()),
+        truncated,
+    ])
+    mcp = FakeMCP(error=RuntimeError("simulated MCP failure"))
+
+    loop = ToolExecutionLoop(llm, mcp, retrieval())
+    result = await loop.run("Inspect.", "Expert.")
+
+    assert result.status == "incomplete"
+    assert result.tool_calls == 1
+    assert result.tool_calls_succeeded == 0
+    assert result.tool_calls_failed == 1
+    assert result.rounds == 2
+    assert len(llm.requests) == 2
+    assert len(mcp.calls) == 1
+
+
 def test_invalid_limits_are_rejected():
     llm = FakeLLM([])
     mcp = FakeMCP()

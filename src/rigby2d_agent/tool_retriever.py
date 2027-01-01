@@ -4,6 +4,30 @@ import re
 class ToolRetriever:
 
     PROFILES = {
+        "inspection": {
+            "priority": 120,
+            "keywords": [
+                "inspect", "inspection", "examine", "review",
+                "audit", "scan", "analyze", "analyse",
+                "inventory", "summarize", "summary",
+                "project structure", "directory structure",
+                "hierarchy", "attachments", "slots",
+                "validate", "validation", "lint",
+                "\u68c0\u67e5", "\u67e5\u770b",
+                "\u5ba1\u67e5", "\u5206\u6790",
+                "\u626b\u63cf", "\u76d8\u70b9",
+                "\u7ed3\u6784", "\u9a8c\u8bc1",
+                "\u68c0\u7d22",
+            ],
+            "primary": [
+                "inspect_project", "describe_rig",
+                "describe_animation", "sample_pose",
+                "validate_project", "lint_animations",
+                "lint_state_machines", "detect_parts",
+                "map_bones", "world_to_local",
+            ],
+            "support": [],
+        },
         "autorig": {
             "priority": 100,
             "keywords": [
@@ -122,6 +146,11 @@ class ToolRetriever:
         _profile["triggers"] = _profile["keywords"]
 
     ALIASES = {
+        "\u68c0\u67e5": ["inspect", "validate", "review"],
+        "\u67e5\u770b": ["inspect", "describe"],
+        "\u5206\u6790": ["analyze", "inspect"],
+        "\u626b\u63cf": ["scan", "inspect"],
+        "\u9a8c\u8bc1": ["validate", "lint"],
         "psd": ["psd"],
         "拆图": ["layer", "parts"],
         "识别部位": ["detect_parts"],

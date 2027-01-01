@@ -56,13 +56,14 @@ class FakeClient:
         return self.response
 
 
-def response(content=None, calls=()):
+def response(content=None, calls=(), finish_reason=None):
     return LLMResponse(
         message=LLMMessage(
             role="assistant",
             content=content,
             tool_calls=tuple(calls),
-        )
+        ),
+        finish_reason=finish_reason,
     )
 
 
@@ -77,6 +78,116 @@ def request():
     )
 
 
+class SequenceClient:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    async def complete(self, request):
+        self.requests.append(request)
+        return self.responses.pop(0)
+
+
+def test_truncated_response_recovers_without_session_and_preserves_context():
+    client = SequenceClient([
+        response('{"partial":', finish_reason="length"),
+        response('{"ok":true}'),
+    ])
+
+    actual = asyncio.run(
+        complete_with_model_escalation(
+            client,
+            request(),
+            phase="planning",
+            max_truncation_retries=2,
+            truncation_recovery_instruction="Regenerate the complete JSON.",
+        )
+    )
+
+    assert actual.message.content == '{"ok":true}'
+    assert len(client.requests) == 2
+    assert client.requests[1].messages[:2] == request().messages
+    assert client.requests[1].messages[2].role == "user"
+    assert client.requests[1].messages[2].content == (
+        "Regenerate the complete JSON."
+    )
+
+
+def test_truncation_recovery_stops_after_configured_limit():
+    client = SequenceClient([
+        response("partial-1", finish_reason="length"),
+        response("partial-2", finish_reason="length"),
+        response("partial-3", finish_reason="length"),
+        response('{"must_not_be_requested":true}'),
+    ])
+
+    with pytest.raises(ModelEscalationProtocolError, match="truncated"):
+        asyncio.run(
+            complete_with_model_escalation(
+                client,
+                request(),
+                phase="planning",
+                max_truncation_retries=2,
+                truncation_recovery_instruction="Regenerate the complete JSON.",
+            )
+        )
+
+    assert len(client.requests) == 3
+
+
+def test_truncation_recovery_keeps_existing_escalation_state():
+    session = FakeSession([
+        response(calls=(escalation_call(),)),
+        response("partial", finish_reason="length"),
+        response('{"ok":true}'),
+    ])
+
+    actual = asyncio.run(
+        complete_with_model_escalation(
+            object(),
+            request(),
+            session=session,
+            phase="planning",
+            task_id="task-1",
+            max_truncation_retries=2,
+            truncation_recovery_instruction="Regenerate the complete JSON.",
+        )
+    )
+
+    assert actual.message.content == '{"ok":true}'
+    assert len(session.requests) == 3
+    assert len(session.escalation_args) == 1
+    assert session.requests[1].tools == ()
+    assert session.requests[2].tools == ()
+    assert session.requests[2].messages[-1].content == (
+        "Regenerate the complete JSON."
+    )
+
+
+def test_truncation_recovery_requires_instruction():
+    with pytest.raises(ValueError, match="instruction"):
+        asyncio.run(
+            complete_with_model_escalation(
+                FakeClient(response("partial", finish_reason="length")),
+                request(),
+                phase="planning",
+                max_truncation_retries=1,
+            )
+        )
+
+
+def test_truncation_retry_count_rejects_boolean():
+    with pytest.raises(ValueError, match="non-negative integer"):
+        asyncio.run(
+            complete_with_model_escalation(
+                FakeClient(response('{"ok":true}')),
+                request(),
+                phase="planning",
+                max_truncation_retries=True,
+            )
+        )
+
+
 def test_without_session_preserves_original_client_path():
     expected = response('{"ok":true}')
     client = FakeClient(expected)
@@ -88,6 +199,29 @@ def test_without_session_preserves_original_client_path():
     assert actual is expected
     assert len(client.requests) == 1
     assert client.requests[0].tools == ()
+
+
+def test_truncated_escalation_control_call_is_rejected():
+    session = FakeSession([
+        response(
+            calls=(escalation_call(),),
+            finish_reason="length",
+        )
+    ])
+
+    with pytest.raises(
+        ModelEscalationProtocolError,
+        match="truncated",
+    ):
+        asyncio.run(
+            complete_with_model_escalation(
+                object(), request(), session=session,
+                phase="planning", task_id="task-truncated",
+            )
+        )
+
+    assert session.escalation_args == []
+    assert len(session.requests) == 1
 
 
 def test_accepted_escalation_preserves_context_and_continues():

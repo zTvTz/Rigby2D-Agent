@@ -488,6 +488,13 @@ class DynamicPlanner:
                 session=escalation_session,
                 phase="planning",
                 task_id=task_id,
+                max_truncation_retries=2,
+                truncation_recovery_instruction=(
+                    "The previous plan response was truncated. Discard it and "
+                    "regenerate the entire plan as one complete raw JSON object. "
+                    "Do not continue or append to the partial response. Follow "
+                    "the exact planning schema and all original task constraints."
+                ),
             )
         except Exception as exc:
             raise PlanningError(

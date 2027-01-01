@@ -233,6 +233,35 @@ def test_dependency_order_is_respected():
     assert len(loops) == 2
 
 
+
+def test_retrieval_receives_only_locally_permitted_tools():
+    instance, _ = controller()
+    instance.mcp_runtime.tools.extend([
+        {
+            "name": "add_animation",
+            "description": "Create an animation.",
+            "inputSchema": {"type": "object"},
+        },
+        {
+            "name": "unknown_remote_tool",
+            "description": "Unknown operation.",
+            "inputSchema": {"type": "object"},
+        },
+    ])
+
+    retriever = instance.tool_retriever
+    report = run(instance.run(make_task()))
+
+    assert report.execution_status == "execution_completed"
+    assert len(retriever.calls) == 1
+    supplied_names = {
+        tool["name"] for tool in retriever.calls[0][1]
+    }
+    assert supplied_names == {"inspect_project"}
+    assert "add_animation" not in supplied_names
+    assert "unknown_remote_tool" not in supplied_names
+
+
 def test_each_step_gets_fresh_tool_retrieval_and_loop():
     plan = make_plan([make_step("one"), make_step("two", ("one",))])
     retriever = FakeRetriever()

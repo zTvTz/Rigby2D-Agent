@@ -457,6 +457,14 @@ class TaskUnderstanding:
                 session=escalation_session,
                 phase="task_understanding",
                 task_id=task_id,
+                max_truncation_retries=2,
+                truncation_recovery_instruction=(
+                    "The previous task-understanding response was truncated. "
+                    "Discard it and regenerate the entire task definition as "
+                    "one complete JSON object. Do not continue or append to "
+                    "the partial response. Follow the required schema and "
+                    "the original user request."
+                ),
             )
         except Exception as exc:
             raise TaskUnderstandingError(
@@ -466,6 +474,12 @@ class TaskUnderstanding:
         if not isinstance(response, LLMResponse):
             raise TaskUnderstandingError(
                 "LLM client returned an invalid response type"
+            )
+
+        if response.finish_reason == "length":
+            raise TaskUnderstandingError(
+                "LLM task-understanding response was truncated "
+                "by the output token limit"
             )
 
         message = response.message

@@ -300,10 +300,11 @@ class ToolExecutionLoop:
 
             messages.append(assistant_message)
 
-            tool_calls = assistant_message.tool_calls
-
-            if not tool_calls:
-                if response.finish_reason == "length":
+            # A truncated tool-call response is never dispatched.
+            # A truncated final summary may be recovered only after successful
+            # tool execution with no failed calls.
+            if response.finish_reason == "length":
+                if assistant_message.tool_calls:
                     return self._result(
                         "incomplete",
                         messages,
@@ -315,6 +316,141 @@ class ToolExecutionLoop:
                         response.finish_reason,
                     )
 
+                if succeeded <= 0 or failed > 0:
+                    return self._result(
+                        "incomplete",
+                        messages,
+                        rounds,
+                        calls,
+                        succeeded,
+                        failed,
+                        assistant_message.content,
+                        response.finish_reason,
+                    )
+
+                recovery_instruction = (
+                    "Your previous final response was truncated. Complete the "
+                    "task summary using only the tool results already present "
+                    "in this conversation. Do not call tools, do not repeat "
+                    "tool operations, and do not claim results that are not "
+                    "supported by those results. Provide the complete final "
+                    "answer now."
+                )
+
+                final_message = assistant_message.content
+
+                for recovery_attempt in range(2):
+                    messages.append(
+                        LLMMessage(
+                            role="user",
+                            content=(
+                                recovery_instruction
+                                if recovery_attempt == 0
+                                else (
+                                    "The previous recovery response was also "
+                                    "truncated. Complete the final answer now, "
+                                    "using only the existing conversation and "
+                                    "tool results. Do not call tools."
+                                )
+                            ),
+                        )
+                    )
+
+                    recovery_request = LLMRequest(
+                        messages=tuple(messages),
+                        tools=(),
+                        temperature=request.temperature,
+                        max_output_tokens=request.max_output_tokens,
+                        response_format=request.response_format,
+                        phase="execution",
+                        task_id=self.task_id,
+                    )
+
+                    if self.escalation_session is None:
+                        recovery_response = await self.llm_client.complete(
+                            recovery_request
+                        )
+                    else:
+                        recovery_response = (
+                            await self.escalation_session.complete(
+                                recovery_request
+                            )
+                        )
+
+                    rounds += 1
+
+                    if not isinstance(recovery_response, LLMResponse):
+                        raise ToolExecutionError(
+                            "LLM client must return an LLMResponse."
+                        )
+
+                    recovery_message = recovery_response.message
+
+                    if recovery_message.role != "assistant":
+                        raise ToolExecutionError(
+                            "LLM response must contain an assistant message."
+                        )
+
+                    messages.append(recovery_message)
+                    final_message = recovery_message.content
+
+                    # Even if the model emits a tool call despite tools=(),
+                    # never dispatch it during summary recovery.
+                    if recovery_message.tool_calls:
+                        return self._result(
+                            "incomplete",
+                            messages,
+                            rounds,
+                            calls,
+                            succeeded,
+                            failed,
+                            final_message,
+                            recovery_response.finish_reason,
+                        )
+
+                    if recovery_response.finish_reason == "length":
+                        continue
+
+                    if (
+                        isinstance(final_message, str)
+                        and final_message.strip()
+                    ):
+                        return self._result(
+                            "model_completed",
+                            messages,
+                            rounds,
+                            calls,
+                            succeeded,
+                            failed,
+                            final_message,
+                            recovery_response.finish_reason,
+                        )
+
+                    return self._result(
+                        "incomplete",
+                        messages,
+                        rounds,
+                        calls,
+                        succeeded,
+                        failed,
+                        final_message,
+                        recovery_response.finish_reason,
+                    )
+
+                return self._result(
+                    "incomplete",
+                    messages,
+                    rounds,
+                    calls,
+                    succeeded,
+                    failed,
+                    final_message,
+                    "length",
+                )
+
+            tool_calls = assistant_message.tool_calls
+
+            if not tool_calls:
                 return self._result(
                     "model_completed",
                     messages,

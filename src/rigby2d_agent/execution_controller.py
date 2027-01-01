@@ -13,6 +13,7 @@ from .task_understanding import TaskDefinition
 from .dynamic_planner import ExecutionPlan
 from .tool_execution_loop import ToolExecutionLoop
 from .task_state import TaskStateStore
+from .tool_permissions import is_tool_permitted
 import threading
 
 
@@ -226,6 +227,20 @@ class ExecutionController:
             if old_steps[step_id].to_dict() != new_steps[step_id].to_dict():
                 return False
         return True
+
+    def _available_tools_for_retrieval(self):
+        """Return only locally authorized tools as model-visible candidates."""
+        tools = self.mcp_runtime.list_tools()
+        return [
+            tool
+            for tool in tools
+            if isinstance(tool, dict)
+            and is_tool_permitted(
+                tool.get("name"),
+                allow_project_edits=self.allow_project_edits,
+                allow_destructive_actions=self.allow_destructive_actions,
+            )
+        ]
 
     def _retrieval_query(self, task, step) -> str:
         # A descriptive query helps the current keyword/profile retriever.
@@ -917,7 +932,7 @@ class ExecutionController:
                 )
                 state_revision = latest.revision
 
-                available_tools = self.mcp_runtime.list_tools()
+                available_tools = self._available_tools_for_retrieval()
                 retrieval_query = self._retrieval_query(definition, step)
                 retrieval = self.tool_retriever.retrieve(
                     retrieval_query,
@@ -1403,7 +1418,7 @@ class ExecutionController:
                         )
                         state_revision = state.revision
 
-                    available_tools = self.mcp_runtime.list_tools()
+                    available_tools = self._available_tools_for_retrieval()
                     retrieval_query = self._retrieval_query(definition, step)
                     retrieval = self.tool_retriever.retrieve(
                         retrieval_query,

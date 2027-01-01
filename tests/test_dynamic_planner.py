@@ -240,6 +240,38 @@ def test_truncated_response_rejected():
         run(planner.plan(make_task()))
 
 
+def test_truncated_response_recovers_and_returns_execution_plan():
+    class SequenceLLM(FakeLLM):
+        def __init__(self, responses):
+            super().__init__()
+            self.responses = list(responses)
+
+        async def complete(self, request):
+            self.requests.append(request)
+            return self.responses.pop(0)
+
+    client = SequenceLLM([
+        LLMResponse(
+            message=LLMMessage(role="assistant", content='{"partial":'),
+            finish_reason="length",
+        ),
+        LLMResponse(
+            message=LLMMessage(
+                role="assistant",
+                content=json.dumps(make_payload()),
+            ),
+        ),
+    ])
+
+    planner = DynamicPlanner(client)
+    result = run(planner.plan(make_task()))
+
+    assert isinstance(result, ExecutionPlan)
+    assert result.revision == 1
+    assert result.task_goal == "Create a character animation."
+    assert len(client.requests) == 2
+
+
 def test_tool_call_response_rejected():
     planner, _ = planner_for(
         tool_calls=(
