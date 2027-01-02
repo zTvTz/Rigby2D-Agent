@@ -64,7 +64,9 @@ def _summarize_artifact_read_events(events):
                     "failures": [], "events": []}
         event = dict(raw)
         kind = event.get("event_type")
-        if kind not in {"read_success", "read_failure"}:
+        if not isinstance(kind, str) or kind not in (
+            "read_success", "read_failure"
+        ):
             return {"valid": False, "read_failure_count": 0,
                     "resolved_count": 0, "unresolved_count": 0,
                     "failures": [], "events": []}
@@ -76,6 +78,44 @@ def _summarize_artifact_read_events(events):
         # The durable event list is append-only and sequences start at one.
         # Gaps or a non-one starting point indicate incomplete/corrupt evidence.
         if sequence != index + 1:
+            return {"valid": False, "read_failure_count": 0,
+                    "resolved_count": 0, "unresolved_count": 0,
+                    "failures": [], "events": []}
+
+        # Validate the recorded read request before trusting its evidence.
+        # Empty path is valid because it selects the stored root value.
+        path = event.get("path")
+        offset = event.get("offset")
+        limit = event.get("limit")
+        max_bytes = event.get("max_bytes")
+
+        if not isinstance(path, str):
+            return {"valid": False, "read_failure_count": 0,
+                    "resolved_count": 0, "unresolved_count": 0,
+                    "failures": [], "events": []}
+
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < 0
+            or isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 100
+            or isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or not 256 <= max_bytes <= 8192
+        ):
+            return {"valid": False, "read_failure_count": 0,
+                    "resolved_count": 0, "unresolved_count": 0,
+                    "failures": [], "events": []}
+
+        artifact_id = event.get("artifact_id")
+        if kind == "read_success":
+            if not isinstance(artifact_id, str) or not artifact_id:
+                return {"valid": False, "read_failure_count": 0,
+                        "resolved_count": 0, "unresolved_count": 0,
+                        "failures": [], "events": []}
+        elif artifact_id is not None and not isinstance(artifact_id, str):
             return {"valid": False, "read_failure_count": 0,
                     "resolved_count": 0, "unresolved_count": 0,
                     "failures": [], "events": []}

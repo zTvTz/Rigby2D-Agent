@@ -1952,3 +1952,74 @@ def test_artifact_read_audit_rejects_sequence_gaps_and_invalid_sequences():
         assert audit["safe_to_complete"] is False
 
 
+def test_artifact_read_audit_rejects_malformed_event_content():
+    from rigby2d_agent.execution_controller import (
+        _summarize_artifact_read_events,
+        _step_failure_audit,
+    )
+
+    def event(sequence, kind, artifact="artifact-a"):
+        return {
+            "audit_sequence": sequence,
+            "event_type": kind,
+            "artifact_id": artifact,
+            "path": "root",
+            "offset": 0,
+            "limit": 100,
+            "max_bytes": 8192,
+        }
+
+    malformed = []
+
+    for artifact in (None, "", 123, True):
+        malformed.append([
+            event(1, "read_success", artifact)
+        ])
+
+    for field, value in (
+        ("path", None),
+        ("path", 123),
+        ("offset", -1),
+        ("offset", True),
+        ("offset", 1.5),
+        ("limit", 0),
+        ("limit", 101),
+        ("limit", True),
+        ("limit", "10"),
+        ("max_bytes", 255),
+        ("max_bytes", 8193),
+        ("max_bytes", True),
+        ("max_bytes", "8192"),
+    ):
+        item = event(1, "read_success")
+        item[field] = value
+        malformed.append([item])
+
+    for history in malformed:
+        summary = _summarize_artifact_read_events(history)
+        assert summary["valid"] is False, history
+        assert _step_failure_audit(history, 1)["safe_to_complete"] is False
+
+    # A failed read without an artifact ID is retained but cannot be resolved.
+    missing_id_failure = event(1, "read_failure", None)
+    missing_id_success = event(2, "read_success", "artifact-a")
+
+    summary = _summarize_artifact_read_events([
+        missing_id_failure,
+        missing_id_success,
+    ])
+
+    assert summary["valid"] is True
+    assert summary["read_failure_count"] == 1
+    assert summary["resolved_count"] == 0
+    assert summary["unresolved_count"] == 1
+    assert _step_failure_audit(
+        [missing_id_failure, missing_id_success], 1
+    )["safe_to_complete"] is False
+
+    # Root path is valid when represented by an empty string.
+    root_event = event(1, "read_success")
+    root_event["path"] = ""
+    assert _summarize_artifact_read_events([root_event])["valid"] is True
+
+
