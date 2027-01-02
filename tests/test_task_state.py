@@ -1067,3 +1067,119 @@ def test_v243d3_started_progress_write_failure_keeps_state_unchanged(
         )
 
     assert store.load("task-001") == before
+
+
+def test_artifact_read_audit_events_append_across_store_reopen(tmp_path):
+    store, state = _make_v243d3_running_step_store(tmp_path)
+
+    state = store.record_step_progress(
+        "task-001",
+        "inspect",
+        "started",
+        expected_revision=state.revision,
+    )
+    state = store.record_step_progress(
+        "task-001",
+        "inspect",
+        "failed",
+        expected_revision=state.revision,
+        audit_event={
+            "event_type": "read_failure",
+            "tool_call_id": "read-before-restart",
+            "artifact_id": "artifact-persisted",
+            "path": "missing",
+            "offset": 0,
+            "limit": 100,
+            "max_bytes": 8192,
+        },
+    )
+
+    first_store = store
+    first_state = first_store.load("task-001")
+    first_step = next(
+        item for item in first_state.steps
+        if item["step_id"] == "inspect"
+    )
+    assert first_step["evidence"]["artifact_read_events"][0]["audit_sequence"] == 1
+
+    # Simulate a new process creating a fresh store instance.
+    reopened_store = TaskStateStore(tmp_path)
+    state = reopened_store.load("task-001")
+
+    state = reopened_store.record_step_progress(
+        "task-001",
+        "inspect",
+        "started",
+        expected_revision=state.revision,
+    )
+    state = reopened_store.record_step_progress(
+        "task-001",
+        "inspect",
+        "succeeded",
+        expected_revision=state.revision,
+        audit_event={
+            "event_type": "read_success",
+            "tool_call_id": "read-after-restart",
+            "artifact_id": "artifact-persisted",
+            "path": "root",
+            "offset": 0,
+            "limit": 100,
+            "max_bytes": 8192,
+        },
+    )
+
+    final_state = reopened_store.load("task-001")
+    step = next(
+        item for item in final_state.steps
+        if item["step_id"] == "inspect"
+    )
+    events = step["evidence"]["artifact_read_events"]
+
+    assert [item["audit_sequence"] for item in events] == [1, 2]
+    assert [item["event_type"] for item in events] == [
+        "read_failure",
+        "read_success",
+    ]
+    assert events[0]["artifact_id"] == events[1]["artifact_id"]
+    assert step["tool_calls"] == 2
+    assert step["tool_calls_failed"] == 1
+    assert step["tool_calls_succeeded"] == 1
+
+
+def test_artifact_read_audit_write_failure_keeps_counters_and_events_unchanged(
+    tmp_path,
+    monkeypatch,
+):
+    store, state = _make_v243d3_running_step_store(tmp_path)
+
+    state = store.record_step_progress(
+        "task-001",
+        "inspect",
+        "started",
+        expected_revision=state.revision,
+    )
+    before = store.load("task-001")
+
+    def fail_write(path, state):
+        raise TaskStateError("Simulated audit atomic write failure")
+
+    monkeypatch.setattr(store, "_write_atomic", fail_write)
+
+    with pytest.raises(TaskStateError, match="audit atomic write failure"):
+        store.record_step_progress(
+            "task-001",
+            "inspect",
+            "failed",
+            expected_revision=before.revision,
+            audit_event={
+                "event_type": "read_failure",
+                "tool_call_id": "read-atomic-failure",
+                "artifact_id": "artifact-atomic",
+                "path": "missing",
+                "offset": 0,
+                "limit": 100,
+                "max_bytes": 8192,
+            },
+        )
+
+    assert store.load("task-001") == before
