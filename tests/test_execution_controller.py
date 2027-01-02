@@ -465,6 +465,76 @@ def test_verifier_result_is_reported_but_acceptance_is_not_claimed():
     )
 
 
+def test_explicit_task_verification_failure_blocks_and_persists_run(
+    tmp_path,
+):
+    class Verifier:
+        async def verify(
+            self, task, project_path, animation_name=None,
+            acceptance_criteria=None,
+        ):
+            return {
+                "status": "failed",
+                "failed": ["project_validation"],
+                "errors": ["Project validation failed."],
+            }
+
+    store = TaskStateStore(tmp_path / "state")
+    instance, _ = controller(
+        verifier=Verifier(),
+        task_state_store=store,
+    )
+
+    report = run(instance.run(
+        make_task(),
+        project_path="TestCharacter",
+        task_id="verify-failed-run",
+    ))
+
+    persisted = store.load("verify-failed-run")
+    assert report.status == "failed"
+    assert report.execution_status == "task_verification_failed"
+    assert report.verification["status"] == "failed"
+    assert persisted.status == "failed"
+    assert persisted.execution_status == "task_verification_failed"
+
+
+def test_explicit_task_verification_failure_blocks_and_persists_resume(
+    tmp_path,
+):
+    class Verifier:
+        async def verify(
+            self, task, project_path, animation_name=None,
+            acceptance_criteria=None,
+        ):
+            return {
+                "status": "failed",
+                "failed": ["project_validation"],
+                "errors": ["Project validation failed."],
+            }
+
+    task, plan, store, task_id, state = _make_interrupted_resume_task(
+        tmp_path
+    )
+    state = _authorize_resume(store, task_id, state)
+
+    instance, loops = _resume_controller(store, FakeResult())
+    instance.task_verifier = Verifier()
+
+    report = run(instance.resume(
+        task_id,
+        project_path="TestCharacter",
+    ))
+
+    persisted = store.load(task_id)
+    assert report.status == "failed"
+    assert report.execution_status == "task_verification_failed"
+    assert report.verification["status"] == "failed"
+    assert persisted.status == "failed"
+    assert persisted.execution_status == "task_verification_failed"
+    assert len(loops) == 1
+
+
 def test_invalid_constructor_limits_are_rejected():
     with pytest.raises(ExecutionControllerError):
         controller(max_steps=0)

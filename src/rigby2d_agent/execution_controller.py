@@ -1500,6 +1500,21 @@ class ExecutionController:
                 )
 
 
+        if (
+            isinstance(verification, Mapping)
+            and verification.get("status") == "failed"
+        ):
+            errors.append("Task verification explicitly failed.")
+            latest = self.task_state_store.transition_task(
+                task_id,
+                "failed",
+                execution_status="task_verification_failed",
+                expected_revision=latest.revision,
+            )
+            return make_resume_report(
+                "failed", "task_verification_failed", latest
+            )
+
         latest = self.task_state_store.transition_task(
             task_id,
             "needs_review",
@@ -2222,6 +2237,17 @@ class ExecutionController:
                     warnings.append(
                         f"Task verification failed: {type(exc).__name__}: {exc}"
                     )
+
+            if (
+                isinstance(verification, Mapping)
+                and verification.get("status") == "failed"
+            ):
+                errors.append("Task verification explicitly failed.")
+                return make_report(
+                    "failed", "task_verification_failed", definition, plan,
+                    reports, verification, replans, total_tool_calls,
+                    errors, warnings,
+                )
 
             return make_report(
                 "needs_review", "execution_completed", definition, plan,
