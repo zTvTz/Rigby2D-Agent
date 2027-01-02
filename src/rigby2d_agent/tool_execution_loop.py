@@ -368,6 +368,39 @@ class ToolExecutionLoop:
                     valid = False
                     break
 
+                items = page.get("items")
+                serialized_bytes = page.get("serialized_bytes")
+                max_bytes = record.get("max_bytes", 8192)
+
+                try:
+                    actual_serialized_bytes = (
+                        len(json.dumps(
+                            items,
+                            ensure_ascii=False,
+                            allow_nan=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8"))
+                        if isinstance(items, list)
+                        else None
+                    )
+                except (TypeError, ValueError):
+                    actual_serialized_bytes = None
+
+                if (
+                    not isinstance(items, list)
+                    or len(items) != returned
+                    or isinstance(serialized_bytes, bool)
+                    or not isinstance(serialized_bytes, int)
+                    or serialized_bytes != actual_serialized_bytes
+                    or isinstance(max_bytes, bool)
+                    or not isinstance(max_bytes, int)
+                    or not 256 <= max_bytes <= 8192
+                    or serialized_bytes > max_bytes
+                ):
+                    valid = False
+                    break
+
                 cursor = offset + returned
 
                 if has_more:

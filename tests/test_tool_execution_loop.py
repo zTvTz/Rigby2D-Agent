@@ -1236,6 +1236,7 @@ async def test_artifact_read_audit_requires_contiguous_pages():
                     "returned": 1,
                     "next_offset": 1,
                     "has_more": True,
+                    "serialized_bytes": 9,
                     "items": ["first"],
                 }
             return {
@@ -1247,6 +1248,7 @@ async def test_artifact_read_audit_requires_contiguous_pages():
                 "returned": 1,
                 "next_offset": None,
                 "has_more": False,
+                "serialized_bytes": 10,
                 "items": ["second"],
             }
 
@@ -1313,30 +1315,38 @@ def test_artifact_read_pagination_rejects_inconsistent_page_evidence():
         returned=1,
         has_more=True,
         next_offset=1,
+        items=None,
+        serialized_bytes=8,
+        requested_max_bytes=8192,
+        include_serialized_bytes=True,
     ):
+        stored_result = {
+            "artifact_id": (
+                artifact if page_artifact is None else page_artifact
+            ),
+            "path": path if page_path is None else page_path,
+            "total": total,
+            "offset": (
+                requested_offset if page_offset is None else page_offset
+            ),
+            "limit": (
+                requested_limit if page_limit is None else page_limit
+            ),
+            "returned": returned,
+            "has_more": has_more,
+            "next_offset": next_offset,
+            "items": ["item"] if items is None else items,
+        }
+        if include_serialized_bytes:
+            stored_result["serialized_bytes"] = serialized_bytes
+
         return {
             "artifact_id": artifact,
             "path": path,
             "offset": requested_offset,
             "limit": requested_limit,
-            "max_bytes": 8192,
-            "stored_result": {
-                "artifact_id": (
-                    artifact if page_artifact is None else page_artifact
-                ),
-                "path": path if page_path is None else page_path,
-                "total": total,
-                "offset": (
-                    requested_offset if page_offset is None else page_offset
-                ),
-                "limit": (
-                    requested_limit if page_limit is None else page_limit
-                ),
-                "returned": returned,
-                "has_more": has_more,
-                "next_offset": next_offset,
-                "items": ["item"],
-            },
+            "max_bytes": requested_max_bytes,
+            "stored_result": stored_result,
         }
 
     def snapshot(records):
@@ -1385,6 +1395,24 @@ def test_artifact_read_pagination_rejects_inconsistent_page_evidence():
     malformed_offset = record(page_offset=True)
     result = snapshot([malformed_offset])
     assert result[0]["collection_complete"] is False
+
+    # Content must be a list whose count matches returned.
+    malformed_content = [
+        record(items="not-a-list"),
+        record(items=[], serialized_bytes=2),
+        record(serialized_bytes=7),
+        record(include_serialized_bytes=False),
+        record(
+            items=["x" * 300],
+            serialized_bytes=304,
+            requested_max_bytes=256,
+        ),
+        record(requested_max_bytes=255),
+    ]
+
+    for item in malformed_content:
+        result = snapshot([item])
+        assert result[0]["collection_complete"] is False, item
 
     # A valid complete two-page collection remains accepted.
     first = record(
