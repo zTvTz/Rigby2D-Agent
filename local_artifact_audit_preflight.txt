@@ -1,0 +1,481 @@
+=== LOCAL SOURCE CHECK ===
+module_path=D:\AIProjects\Rigby2D-Agent\src\rigby2d_agent\tool_execution_loop.py
+module_exists=True
+module_lines=885
+
+--- module lines 1-100 ---
+1: """Multi-round execution loop for Rigby2D MCP tools."""
+2: 
+3: import json
+4: import inspect
+5: from collections.abc import Mapping
+6: from dataclasses import dataclass
+7: from typing import Any, Callable
+8: 
+9: from rigby2d_agent.openai_compatible import ToolArgumentsParseError
+10: from rigby2d_agent.llm_client import (
+11:     LLMMessage,
+12:     LLMRequest,
+13:     LLMResponse,
+14:     ToolSpec,
+15: )
+16: from rigby2d_agent.tool_permissions import is_tool_permitted
+17: from rigby2d_agent.mcp_runtime import MCPRuntime, MCPRuntimeError
+18: from rigby2d_agent.tool_validator import (
+19:     ToolValidationError,
+20:     ToolValidator,
+21: )
+22: from .model_escalation import (MODEL_ESCALATION_TOOL_NAME, ModelEscalationRequest, model_escalation_tool_spec)
+23: from .model_escalation_session import ModelEscalationSession
+24: from .tool_result_store import ToolResultStore
+25: 
+26: 
+27: _RESULT_READ_TOOL = ToolSpec(
+28:     name="read_tool_result",
+29:     description=(
+30:         "Read a previously stored MCP result by artifact_id. "
+31:         "Use path to select only the fields needed; numeric path segments "
+32:         "select array elements. Arrays are paginated with offset and limit. "
+33:         "Each read is bounded by max_bytes. When has_more is true, continue "
+34:         "from the returned next_offset. If an array item exceeds the byte "
+35:         "budget, read its required nested fields using its numeric index. "
+36:         "Do not treat partial reads as complete results. This does not "
+37:         "execute an MCP operation."
+38:     ),
+39:     input_schema={
+40:         "type": "object",
+41:         "properties": {
+42:             "artifact_id": {"type": "string"},
+43:             "path": {"type": "string"},
+44:             "offset": {"type": "integer", "minimum": 0},
+45:             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+46:             "max_bytes": {"type": "integer", "minimum": 256, "maximum": 8192},
+47:         },
+48:         "required": ["artifact_id"],
+49:         "additionalProperties": False,
+50:     },
+51: )
+52: 
+53: 
+54: class ToolExecutionError(Exception):
+55:     """Raised when the execution loop receives an invalid response."""
+56: 
+57: 
+58: class ToolResultPersistenceError(ToolExecutionError):
+59:     """MCP tool completed, but its result could not be persisted."""
+60: 
+61: 
+62: class ToolPermissionError(ToolExecutionError):
+63:     """Raised when a tool is blocked by the execution permission policy."""
+64: 
+65: 
+66: @dataclass(frozen=True, slots=True)
+67: class ToolExecutionResult:
+68:     """Final state of one execution-loop run."""
+69: 
+70:     status: str
+71:     final_message: str | None
+72:     messages: tuple[LLMMessage, ...]
+73:     rounds: int
+74:     tool_calls: int
+75:     tool_calls_succeeded: int
+76:     tool_calls_failed: int
+77:     finish_reason: str | None = None
+78:     artifact_manifests: tuple[Mapping[str, Any], ...] = ()
+79: 
+80:     @property
+81:     def acceptance_required(self) -> bool:
+82:         """Task-level verification is performed by a separate component."""
+83:         return self.status == "model_completed"
+84: 
+85: 
+86: class ToolExecutionLoop:
+87:     """Run model responses and authorized MCP tools in sequential rounds."""
+88: 
+89:     def __init__(
+90:         self,
+91:         llm_client,
+92:         mcp_runtime,
+93:         retrieval: Mapping[str, Any],
+94:         *,
+95:         max_rounds: int = 8,
+96:         max_tool_calls: int = 32,
+97:         temperature: float | None = None,
+98:         max_output_tokens: int | None = None,
+99:         allow_project_edits: bool = False,
+100:         allow_destructive_actions: bool = False,
+
+--- module lines 230-275 ---
+230:     @staticmethod
+231:     def _error_payload(
+232:         error_type: str,
+233:         message: str,
+234:         *,
+235:         repeated: bool = False,
+236:     ) -> dict[str, Any]:
+237:         return {
+238:             "ok": False,
+239:             "error_type": error_type,
+240:             "message": message,
+241:             "repeated_failure_blocked": repeated,
+242:         }
+243: 
+244:     def _result(
+245:         self,
+246:         status: str,
+247:         messages: list[LLMMessage],
+248:         rounds: int,
+249:         calls: int,
+250:         succeeded: int,
+251:         failed: int,
+252:         final_message: str | None = None,
+253:         finish_reason: str | None = None,
+254:     ) -> ToolExecutionResult:
+255:         return ToolExecutionResult(
+256:             status=status,
+257:             final_message=final_message,
+258:             messages=tuple(messages),
+259:             rounds=rounds,
+260:             tool_calls=calls,
+261:             tool_calls_succeeded=succeeded,
+262:             tool_calls_failed=failed,
+263:             finish_reason=finish_reason,
+264:             artifact_manifests=tuple(
+265:                 dict(item) for item in self._artifact_manifests
+266:             ),
+267:         )
+268: 
+269:     async def _emit_event(
+270:         self, event: str, tool_call, payload=None
+271:     ) -> None:
+272:         target = self.llm_client
+273:         if self.escalation_session is not None:
+274:             target = getattr(self.escalation_session, '_coordinator', target)
+275:         observer = getattr(target, 'dialogue_observer', None)
+
+--- module lines 650-875 ---
+650: 
+651:                 calls += 1
+652:                 await self._emit_event("started", tool_call)
+653:                 fingerprint = self._fingerprint(
+654:                     tool_call.name,
+655:                     tool_call.arguments,
+656:                 )
+657: 
+658:                 if fingerprint in failed_fingerprints:
+659:                     failed += 1
+660:                     if tool_call.name != "read_tool_result":
+661:                         failed_non_read_calls += 1
+662:                     await self._emit_event("failed", tool_call)
+663:                     messages.append(
+664:                         self._tool_message(
+665:                             tool_call,
+666:                             self._error_payload(
+667:                                 "repeated_failure",
+668:                                 "The same tool and arguments have already "
+669:                                 "failed. Repeating this call is blocked. "
+670:                                 "Change the arguments or choose another "
+671:                                 "recovery strategy.",
+672:                                 repeated=True,
+673:                             ),
+674:                         )
+675:                     )
+676:                     continue
+677: 
+678:                 try:
+679:                     if tool_call.name == "read_tool_result":
+680:                         if self.tool_result_store is None:
+681:                             raise ToolExecutionError(
+682:                                 "Stored-result retrieval is unavailable."
+683:                             )
+684:                         arguments = tool_call.arguments
+685:                         if not isinstance(arguments, Mapping):
+686:                             raise ToolExecutionError(
+687:                                 "read_tool_result arguments must be an object."
+688:                             )
+689:                         arguments = dict(arguments)
+690:                         artifact_id = arguments.get("artifact_id")
+691:                         if not isinstance(artifact_id, str) or not artifact_id:
+692:                             raise ToolExecutionError(
+693:                                 "read_tool_result requires artifact_id."
+694:                             )
+695:                         payload = {
+696:                             "ok": True,
+697:                             "stored_result": self.tool_result_store.read(
+698:                                 self.task_id,
+699:                                 artifact_id,
+700:                                 path=arguments.get("path", ""),
+701:                                 offset=arguments.get("offset", 0),
+702:                                 limit=arguments.get("limit", 100),
+703:                                 max_bytes=arguments.get("max_bytes", 8192),
+704:                             ),
+705:                         }
+706:                     else:
+707:                         self.validator.validate_call(tool_call)
+708: 
+709:                         # Use the authoritative current runtime definition.
+710:                         try:
+711:                             runtime_tool = self.mcp_runtime.get_tool(tool_call.name)
+712:                         except Exception as exc:
+713:                             raise ToolPermissionError(
+714:                                 f"Unable to verify permissions for {tool_call.name!r}: "
+715:                                 f"{type(exc).__name__}: {exc}"
+716:                             ) from exc
+717: 
+718:                         if not isinstance(runtime_tool, Mapping):
+719:                             raise ToolPermissionError("Runtime tool definition is not a mapping.")
+720:                         if runtime_tool.get("name") != tool_call.name:
+721:                             raise ToolPermissionError("Runtime tool definition name mismatch.")
+722: 
+723:                         expected_schema = self._schemas_by_name.get(tool_call.name)
+724:                         runtime_schema = runtime_tool.get("inputSchema")
+725:                         if (
+726:                             not isinstance(expected_schema, Mapping)
+727:                             or not isinstance(runtime_schema, Mapping)
+728:                             or runtime_schema != expected_schema
+729:                         ):
+730:                             raise ToolExecutionError(
+731:                                 f"Runtime schema missing or drift detected for "
+732:                                 f"{tool_call.name!r}; tool execution was blocked."
+733:                             )
+734: 
+735:                         if not self._permission_allowed(
+736:                             runtime_tool,
+737:                             allow_project_edits=self.allow_project_edits,
+738:                             allow_destructive_actions=self.allow_destructive_actions,
+739:                         ):
+740:                             raise ToolPermissionError(
+741:                                 f"Permission denied for tool {tool_call.name!r}: "
+742:                                 "tool is not trusted by the local permission policy or required permissions are disabled."
+743:                             )
+744: 
+745:                         if isinstance(self.mcp_runtime, MCPRuntime):
+746:                             result = await self.mcp_runtime.call_tool(
+747:                                 tool_call.name,
+748:                                 dict(tool_call.arguments),
+749:                                 expected_schema=expected_schema,
+750:                             )
+751:                         else:
+752:                             result = await self.mcp_runtime.call_tool(
+753:                                 tool_call.name,
+754:                                 dict(tool_call.arguments),
+755:                             )
+756: 
+757:                         if not isinstance(result, Mapping):
+758:                             raise ToolExecutionError(
+759:                                 "MCP call_tool() must return a mapping."
+760:                             )
+761: 
+762:                         if result.get("isError"):
+763:                             raise MCPRuntimeError(
+764:                                 self._serialize(result)
+765:                             )
+766: 
+767:                         if self.tool_result_store is not None:
+768:                             try:
+769:                                 manifest = self.tool_result_store.put(
+770:                                     task_id=self.task_id,
+771:                                     step_id=self.step_id,
+772:                                     tool_call_id=tool_call.id,
+773:                                     tool_name=tool_call.name,
+774:                                     result=result,
+775:                                 )
+776:                             except Exception as exc:
+777:                                 raise ToolResultPersistenceError(
+778:                                     f"MCP tool {tool_call.name!r} "
+779:                                     f"(call_id={tool_call.id!r}) completed, "
+780:                                     f"but result persistence failed: "
+781:                                     f"{type(exc).__name__}: {exc}"
+782:                                 ) from exc
+783: 
+784:                             self._artifact_manifests.append(manifest)
+785:                             payload = {
+786:                                 "ok": True,
+787:                                 "stored_result": manifest,
+788:                                 "retrieval_tool": "read_tool_result",
+789:                                 "retrieval_hint": (
+790:                                     "The complete original result is saved; it has not been "
+791:                                     "truncated. Retrieve only the fields needed "
+792:                                     "using read_tool_result. For arrays, inspect "
+793:                                     "total, has_more and next_offset; when "
+794:                                     "has_more is true, continue from exactly "
+795:                                     "next_offset. If one array item exceeds the "
+796:                                     "byte budget, use its numeric index in path "
+797:                                     "to read smaller nested fields. Do not assume "
+798:                                     "an unread portion, failed read, or partial "
+799:                                     "page is complete. Do not invent missing "
+800:                                     "values; report incomplete evidence when "
+801:                                     "required data cannot be retrieved."
+802:                                 ),
+803:                             }
+804:                         else:
+805:                             payload = {
+806:                                 "ok": True,
+807:                                 "result": result,
+808:                             }
+809: 
+810:                     messages.append(
+811:                         self._tool_message(tool_call, payload)
+812:                     )
+813:                     succeeded += 1
+814: 
+815:                 except ToolResultPersistenceError:
+816:                     # The MCP operation may already have succeeded.
+817:                     # Do not classify it as a normal tool failure or retry it.
+818:                     raise
+819: 
+820:                 except ToolPermissionError as exc:
+821:                     failed_fingerprints.add(fingerprint)
+822:                     failed += 1
+823:                     if tool_call.name != "read_tool_result":
+824:                         failed_non_read_calls += 1
+825:                     await self._emit_event("failed", tool_call)
+826:                     messages.append(
+827:                         self._tool_message(
+828:                             tool_call,
+829:                             self._error_payload("permission_denied", str(exc)),
+830:                         )
+831:                     )
+832: 
+833:                 except ToolValidationError as exc:
+834:                     failed_fingerprints.add(fingerprint)
+835:                     failed += 1
+836:                     if tool_call.name != "read_tool_result":
+837:                         failed_non_read_calls += 1
+838:                     await self._emit_event("failed", tool_call)
+839: 
+840:                     messages.append(
+841:                         self._tool_message(
+842:                             tool_call,
+843:                             self._error_payload(
+844:                                 "validation_error",
+845:                                 str(exc),
+846:                             ),
+847:                         )
+848:                     )
+849: 
+850:                 except Exception as exc:
+851:                     failed_fingerprints.add(fingerprint)
+852:                     failed += 1
+853:                     if tool_call.name != "read_tool_result":
+854:                         failed_non_read_calls += 1
+855:                     await self._emit_event("failed", tool_call)
+856: 
+857:                     error_type = (
+858:                         "mcp_error"
+859:                         if isinstance(exc, MCPRuntimeError)
+860:                         else "execution_error"
+861:                     )
+862: 
+863:                     messages.append(
+864:                         self._tool_message(
+865:                             tool_call,
+866:                             self._error_payload(
+867:                                 error_type,
+868:                                 f"{type(exc).__name__}: {exc}",
+869:                             ),
+870:                         )
+871:                     )
+872: 
+873:                 else:
+874:                     await self._emit_event(
+875:                         "succeeded", tool_call, payload=payload
+
+=== IMPORT CHECK ===
+imported_from=D:\AIProjects\Rigby2D-Agent\src\rigby2d_agent\tool_execution_loop.py
+ToolExecutionError=True
+ToolResultPersistenceError=True
+ToolExecutionResult=True
+
+=== TEST FILE CHECK ===
+test_lines=1201
+1: import pytest
+2: 
+3: from rigby2d_agent.llm_client import (
+4:     LLMMessage,
+5:     LLMResponse,
+6:     ToolCall,
+7: )
+8: from rigby2d_agent.openai_compatible import ToolArgumentsParseError
+9: from rigby2d_agent.tool_execution_loop import (
+10:     ToolExecutionError,
+11:     ToolResultPersistenceError,
+12:     ToolExecutionLoop,
+13: )
+14: 
+15: 
+16: READ_ONLY = {
+17:     "readOnlyHint": True,
+18:     "destructiveHint": False,
+19: }
+20: 
+21: 
+22: def retrieval(name="inspect_project", annotations=READ_ONLY):
+23:     return {
+24:         "selected": [
+25:             {
+26:                 "name": name,
+27:                 "description": "Inspect project.",
+28:                 "annotations": annotations,
+29:                 "inputSchema": {
+30:                     "type": "object",
+31:                     "properties": {
+32:                         "path": {"type": "string"},
+33:                     },
+34:                     "required": ["path"],
+35:                     "additionalProperties": False,
+36:                 },
+37:             }
+38:         ]
+39:     }
+40: 
+41: 
+42: def call(call_id="call_1", path="Character.psd", name="inspect_project"):
+43:     return ToolCall(
+44:         id=call_id,
+45:         name=name,
+46:         arguments={"path": path},
+47:     )
+48: 
+49: 
+50: class FakeLLM:
+51:     def __init__(self, responses):
+52:         self.responses = list(responses)
+53:         self.requests = []
+54: 
+55:     async def complete(self, request):
+56:         self.requests.append(request)
+57:         if not self.responses:
+58:             raise AssertionError("Unexpected additional LLM request.")
+59:         response = self.responses.pop(0)
+60:         if isinstance(response, Exception):
+61:             raise response
+62:         return response
+63: 
+64: 
+65: class FakeMCP:
+66:     def __init__(self, error=None, annotations=READ_ONLY):
+67:         self.calls = []
+68:         self.error = error
+69:         self.annotations = annotations
+70: 
+71:     def get_tool(self, name):
+72:         return {
+73:             "name": name,
+74:             "inputSchema": retrieval(name=name)["selected"][0]["inputSchema"],
+75:             "annotations": self.annotations,
+76:         }
+77: 
+78:     async def call_tool(self, name, arguments):
+79:         self.calls.append((name, arguments))
+80:         if self.error:
+81:             raise self.error
+82:         return {
+83:             "tool": name,
+84:             "isError": False,
+85:             "content": [{"type": "text", "text": "Inspection complete"}],
+86:             "structuredContent": {"valid": True},
+87:         }
+88: 
+89: 
+90: def assistant_tool(*tool_calls):
