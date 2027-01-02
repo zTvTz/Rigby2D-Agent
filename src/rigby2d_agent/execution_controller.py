@@ -73,7 +73,9 @@ def _summarize_artifact_read_events(events):
             return {"valid": False, "read_failure_count": 0,
                     "resolved_count": 0, "unresolved_count": 0,
                     "failures": [], "events": []}
-        if index and sequence <= normalized[-1]["audit_sequence"]:
+        # The durable event list is append-only and sequences start at one.
+        # Gaps or a non-one starting point indicate incomplete/corrupt evidence.
+        if sequence != index + 1:
             return {"valid": False, "read_failure_count": 0,
                     "resolved_count": 0, "unresolved_count": 0,
                     "failures": [], "events": []}

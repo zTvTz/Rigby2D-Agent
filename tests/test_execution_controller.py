@@ -1917,3 +1917,38 @@ def test_resume_does_not_resolve_read_failure_with_different_artifact(tmp_path):
     assert second["tool_calls_succeeded"] == 1
     assert len(loops) == 1
 
+def test_artifact_read_audit_rejects_sequence_gaps_and_invalid_sequences():
+    from rigby2d_agent.execution_controller import (
+        _summarize_artifact_read_events,
+        _step_failure_audit,
+    )
+
+    def event(sequence, kind, artifact="artifact-a"):
+        return {
+            "audit_sequence": sequence,
+            "event_type": kind,
+            "artifact_id": artifact,
+            "path": "root",
+            "offset": 0,
+            "limit": 100,
+            "max_bytes": 8192,
+        }
+
+    malformed_histories = [
+        [event(2, "read_failure")],
+        [
+            event(1, "read_failure"),
+            event(3, "read_success"),
+        ],
+        [event(0, "read_failure")],
+        [event(True, "read_failure")],
+        [event(-1, "read_failure")],
+    ]
+
+    for history in malformed_histories:
+        summary = _summarize_artifact_read_events(history)
+        assert summary["valid"] is False
+        audit = _step_failure_audit(history, 1)
+        assert audit["safe_to_complete"] is False
+
+
