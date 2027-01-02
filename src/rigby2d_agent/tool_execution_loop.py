@@ -78,6 +78,7 @@ class ToolExecutionResult:
     artifact_manifests: tuple[Mapping[str, Any], ...] = ()
     artifact_reads: tuple[Mapping[str, Any], ...] = ()
     artifact_read_failures: tuple[Mapping[str, Any], ...] = ()
+    artifact_read_events: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def acceptance_required(self) -> bool:
@@ -170,6 +171,7 @@ class ToolExecutionLoop:
         self._artifact_manifests = []
         self._artifact_reads = []
         self._artifact_read_failures = []
+        self._artifact_read_events = []
 
         self.tools = tuple(
             ToolSpec(
@@ -266,6 +268,17 @@ class ToolExecutionLoop:
             "max_bytes": arguments.get("max_bytes", 8192),
             "error_type": type(error).__name__,
             "error_message": str(error),
+            "repeated_failure_blocked": repeated,
+        })
+        self._artifact_read_events.append({
+            "audit_sequence": len(self._artifact_read_events) + 1,
+            "event_type": "read_failure",
+            "tool_call_id": tool_call.id,
+            "artifact_id": artifact_id if isinstance(artifact_id, str) else None,
+            "path": arguments.get("path", ""),
+            "offset": arguments.get("offset", 0),
+            "limit": arguments.get("limit", 100),
+            "max_bytes": arguments.get("max_bytes", 8192),
             "repeated_failure_blocked": repeated,
         })
 
@@ -373,6 +386,9 @@ class ToolExecutionLoop:
             artifact_read_failures=tuple(
                 dict(item) for item in self._artifact_read_failures
             ),
+            artifact_read_events=tuple(
+                dict(item) for item in self._artifact_read_events
+            ),
         )
 
     async def _emit_event(
@@ -419,6 +435,7 @@ class ToolExecutionLoop:
         self._artifact_manifests = []
         self._artifact_reads = []
         self._artifact_read_failures = []
+        self._artifact_read_events = []
         rounds = 0
         calls = 0
         succeeded = 0
@@ -835,6 +852,16 @@ class ToolExecutionLoop:
                                 if isinstance(stored_result, Mapping)
                                 else {"value": stored_result}
                             ),
+                        })
+                        self._artifact_read_events.append({
+                            "audit_sequence": len(self._artifact_read_events) + 1,
+                            "event_type": "read_success",
+                            "tool_call_id": tool_call.id,
+                            "artifact_id": artifact_id,
+                            "path": read_path,
+                            "offset": read_offset,
+                            "limit": read_limit,
+                            "max_bytes": read_max_bytes,
                         })
 
                         payload = {

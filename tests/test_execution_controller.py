@@ -1668,3 +1668,81 @@ def test_resume_artifact_read_audit_is_reported_and_persisted(tmp_path):
     assert second["evidence"]["artifact_reads"] == list(reads)
     assert second["evidence"]["artifact_read_failures"] == list(failures)
     assert len(loops) == 1
+
+
+def test_artifact_read_event_resolution_is_ordered_and_fail_closed():
+    from rigby2d_agent.execution_controller import (
+        _summarize_artifact_read_events,
+        _step_failure_audit,
+    )
+
+    def event(seq, kind, artifact, path="root"):
+        return {
+            "audit_sequence": seq,
+            "event_type": kind,
+            "artifact_id": artifact,
+            "path": path,
+            "offset": 0,
+            "limit": 100,
+            "max_bytes": 8192,
+        }
+
+    resolved = _step_failure_audit([
+        event(1, "read_failure", "a", "missing"),
+        event(2, "read_success", "a", "root"),
+    ], 1)
+    assert resolved["safe_to_complete"] is True
+    assert resolved["read_failure_count"] == 1
+    assert resolved["resolved_count"] == 1
+    assert resolved["failures"][0]["same_request_retried_successfully"] is False
+
+    same_request = _step_failure_audit([
+        event(1, "read_failure", "a", "root"),
+        event(2, "read_success", "a", "root"),
+    ], 1)
+    assert same_request["safe_to_complete"] is True
+    assert same_request["failures"][0]["same_request_retried_successfully"] is True
+
+    reverse = _step_failure_audit([
+        event(1, "read_success", "a"),
+        event(2, "read_failure", "a"),
+    ], 1)
+    assert reverse["safe_to_complete"] is False
+    assert reverse["unresolved_count"] == 1
+
+    different = _step_failure_audit([
+        event(1, "read_failure", "a"),
+        event(2, "read_success", "b"),
+    ], 1)
+    assert different["safe_to_complete"] is False
+
+    missing = _step_failure_audit([
+        event(1, "read_failure", None),
+        event(2, "read_success", "a"),
+    ], 1)
+    assert missing["safe_to_complete"] is False
+
+    non_read = _step_failure_audit([
+        event(1, "read_failure", "a"),
+        event(2, "read_success", "a"),
+    ], 2)
+    assert non_read["safe_to_complete"] is False
+    assert non_read["non_read_failures"] == 1
+
+    repeated = _step_failure_audit([
+        event(1, "read_failure", "a"),
+        event(2, "read_failure", "a"),
+        event(3, "read_success", "a"),
+    ], 2)
+    assert repeated["safe_to_complete"] is True
+    assert repeated["resolved_count"] == 2
+
+    # Compatibility: no event history is safe only when no failures were recorded.
+    assert _step_failure_audit(None, 0)["safe_to_complete"] is True
+    assert _step_failure_audit(None, 1)["safe_to_complete"] is False
+
+    # Invalid counters must never pass the completion gate.
+    for invalid_counter in (True, -1, 1.5, "1", None):
+        assert _step_failure_audit([], invalid_counter)["safe_to_complete"] is False
+
+    assert _summarize_artifact_read_events(None)["valid"] is False

@@ -1026,8 +1026,9 @@ class TaskStateStore:
         event: str,
         *,
         expected_revision: int,
+        audit_event: Mapping[str, Any] | None = None,
     ) -> TaskState:
-        """Atomically persist one tool-call lifecycle event.
+        """Atomically persist one tool-call lifecycle event and optional read audit.
 
         Events:
         - started: increments total calls before the external operation.
@@ -1081,6 +1082,34 @@ class TaskStateStore:
                 raise TaskStateError(
                     "Tool progress requires a running step."
                 )
+
+            if audit_event is not None:
+                if event not in {"succeeded", "failed"}:
+                    raise TaskStateError(
+                        "Audit events require a terminal tool-call event."
+                    )
+                if not isinstance(audit_event, Mapping):
+                    raise TaskStateError("audit_event must be a mapping.")
+                event_copy = _json_copy(dict(audit_event), "audit_event")
+                event_type = event_copy.get("event_type")
+                if event_type not in {"read_success", "read_failure"}:
+                    raise TaskStateError("Invalid artifact read audit event.")
+                if (event == "succeeded") != (event_type == "read_success"):
+                    raise TaskStateError("Audit event does not match tool outcome.")
+                evidence = item.get("evidence")
+                if evidence is None:
+                    evidence = {}
+                if not isinstance(evidence, dict):
+                    raise TaskStateError("Step evidence is invalid.")
+                evidence = dict(evidence)
+                events = evidence.get("artifact_read_events", [])
+                if not isinstance(events, list):
+                    raise TaskStateError("Artifact read event history is invalid.")
+                event_copy["audit_sequence"] = len(events) + 1
+                events = list(events)
+                events.append(event_copy)
+                evidence["artifact_read_events"] = events
+                item["evidence"] = evidence
 
             if event == "started":
                 item["tool_calls"] += 1

@@ -48,6 +48,125 @@ class NoToolsRetrievedError(ExecutionControllerError):
     """Raised when retrieval produces no executable tools."""
 
 
+def _summarize_artifact_read_events(events):
+    """Resolve failures only against later successes for the same artifact."""
+    if not isinstance(events, list):
+        return {"valid": False, "read_failure_count": 0,
+                "resolved_count": 0, "unresolved_count": 0,
+                "failures": [], "events": []}
+
+    normalized = []
+    failures = []
+    for index, raw in enumerate(events):
+        if not isinstance(raw, Mapping):
+            return {"valid": False, "read_failure_count": 0,
+                    "resolved_count": 0, "unresolved_count": 0,
+                    "failures": [], "events": []}
+        event = dict(raw)
+        kind = event.get("event_type")
+        if kind not in {"read_success", "read_failure"}:
+            return {"valid": False, "read_failure_count": 0,
+                    "resolved_count": 0, "unresolved_count": 0,
+                    "failures": [], "events": []}
+        sequence = event.get("audit_sequence")
+        if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+            return {"valid": False, "read_failure_count": 0,
+                    "resolved_count": 0, "unresolved_count": 0,
+                    "failures": [], "events": []}
+        if index and sequence <= normalized[-1]["audit_sequence"]:
+            return {"valid": False, "read_failure_count": 0,
+                    "resolved_count": 0, "unresolved_count": 0,
+                    "failures": [], "events": []}
+
+        normalized.append(event)
+        if kind == "read_failure":
+            failures.append({
+                "event": event,
+                "resolved": False,
+                "resolved_by_sequence": None,
+                "same_request_retried_successfully": False,
+            })
+        else:
+            artifact_id = event.get("artifact_id")
+            if not isinstance(artifact_id, str) or not artifact_id:
+                continue
+            for failure in failures:
+                failed_event = failure["event"]
+                if failure["resolved"]:
+                    continue
+                if failed_event.get("artifact_id") != artifact_id:
+                    continue
+                failure["resolved"] = True
+                failure["resolved_by_sequence"] = sequence
+                request_fields = ("path", "offset", "limit", "max_bytes")
+                failure["same_request_retried_successfully"] = all(
+                    failed_event.get(field) == event.get(field)
+                    for field in request_fields
+                )
+
+    unresolved = [
+        item for item in failures
+        if not item["resolved"]
+        or not isinstance(item["event"].get("artifact_id"), str)
+        or not item["event"].get("artifact_id")
+    ]
+    return {
+        "valid": True,
+        "read_failure_count": len(failures),
+        "resolved_count": len(failures) - len(unresolved),
+        "unresolved_count": len(unresolved),
+        "failures": failures,
+        "events": normalized,
+    }
+
+
+def _step_failure_audit(events, cumulative_failed):
+    # Reject malformed counters rather than allowing arithmetic or bool coercion.
+    if (
+        isinstance(cumulative_failed, bool)
+        or not isinstance(cumulative_failed, int)
+        or cumulative_failed < 0
+    ):
+        return {
+            "valid": False,
+            "read_failure_count": 0,
+            "resolved_count": 0,
+            "unresolved_count": 0,
+            "failures": [],
+            "events": [],
+            "non_read_failures": cumulative_failed,
+            "safe_to_complete": False,
+        }
+
+    # Old steps with no read events and no recorded failures remain compatible.
+    # Missing event history with any recorded failure remains fail-closed.
+    if events is None and cumulative_failed == 0:
+        summary = {
+            "valid": True,
+            "read_failure_count": 0,
+            "resolved_count": 0,
+            "unresolved_count": 0,
+            "failures": [],
+            "events": [],
+        }
+    else:
+        summary = _summarize_artifact_read_events(events)
+
+    if not summary["valid"]:
+        return {**summary, "non_read_failures": cumulative_failed,
+                "safe_to_complete": False}
+
+    read_failures = summary["read_failure_count"]
+    if read_failures > cumulative_failed:
+        return {**summary, "non_read_failures": cumulative_failed,
+                "safe_to_complete": False}
+
+    non_read = cumulative_failed - read_failures
+    safe = non_read == 0 and summary["unresolved_count"] == 0
+    return {**summary, "non_read_failures": non_read,
+            "safe_to_complete": safe}
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionReport:
     status: str
@@ -902,6 +1021,11 @@ class ExecutionController:
                     if isinstance(persisted_evidence, Mapping)
                     else []
                 )
+                persisted_read_events = (
+                    persisted_evidence.get("artifact_read_events", [])
+                    if isinstance(persisted_evidence, Mapping)
+                    else []
+                )
                 reports.append({
                     "step_id": step.step_id,
                     "objective": step.objective,
@@ -915,6 +1039,7 @@ class ExecutionController:
                     "artifact_manifests": list(persisted_manifests),
                     "artifact_reads": list(persisted_reads),
                     "artifact_read_failures": list(persisted_read_failures),
+                    "artifact_read_events": list(persisted_read_events),
                 })
 
         errors = []
@@ -1031,11 +1156,31 @@ class ExecutionController:
 
                 async def event_callback(event, tool_call):
                     nonlocal state_revision
+                    audit_event = None
+                    if (
+                        getattr(tool_call, "name", None) == "read_tool_result"
+                        and event in {"succeeded", "failed"}
+                    ):
+                        arguments = getattr(tool_call, "arguments", {})
+                        if not isinstance(arguments, Mapping):
+                            arguments = {}
+                        audit_event = {
+                            "event_type": (
+                                "read_success" if event == "succeeded"
+                                else "read_failure"
+                            ),
+                            "tool_call_id": getattr(tool_call, "id", None),
+                            "artifact_id": arguments.get("artifact_id"),
+                            "path": arguments.get("path", ""),
+                            "offset": arguments.get("offset", 0),
+                            "limit": arguments.get("limit", 100),
+                            "max_bytes": arguments.get("max_bytes", 8192),
+                        }
+                    kwargs = {"expected_revision": state_revision}
+                    if audit_event is not None:
+                        kwargs["audit_event"] = audit_event
                     updated = self.task_state_store.record_step_progress(
-                        task_id,
-                        step.step_id,
-                        event,
-                        expected_revision=state_revision,
+                        task_id, step.step_id, event, **kwargs
                     )
                     state_revision = updated.revision
 
@@ -1120,6 +1265,15 @@ class ExecutionController:
                 cumulative_calls = persisted_step["tool_calls"]
                 cumulative_succeeded = persisted_step["tool_calls_succeeded"]
                 cumulative_failed = persisted_step["tool_calls_failed"]
+                persisted_evidence = persisted_step.get("evidence")
+                persisted_events = (
+                    persisted_evidence.get("artifact_read_events")
+                    if isinstance(persisted_evidence, Mapping)
+                    else None
+                )
+                failure_audit = _step_failure_audit(
+                    persisted_events, cumulative_failed
+                )
 
                 step_record.update({
                     "status": result.status,
@@ -1142,12 +1296,14 @@ class ExecutionController:
                             getattr(result, "artifact_read_failures", ()) or ()
                         )
                     ],
+                    "artifact_read_events": list(failure_audit.get("events", [])),
+                    "artifact_read_failure_audit": failure_audit,
                 })
 
                 step_ok = (
                     result.status == "model_completed"
                     and cumulative_succeeded > 0
-                    and cumulative_failed == 0
+                    and failure_audit["safe_to_complete"]
                     and bool(result.final_message)
                 )
 
@@ -1170,6 +1326,8 @@ class ExecutionController:
                                 getattr(result, "artifact_read_failures", ()) or ()
                             )
                         ],
+                        "artifact_read_events": list(failure_audit.get("events", [])),
+                        "artifact_read_failure_audit": failure_audit,
                     }
                     latest = self.task_state_store.transition_step(
                         task_id,
@@ -1559,11 +1717,31 @@ class ExecutionController:
                     if persisted:
                         async def event_callback(event, tool_call):
                             nonlocal state_revision
+                            audit_event = None
+                            if (
+                                getattr(tool_call, "name", None) == "read_tool_result"
+                                and event in {"succeeded", "failed"}
+                            ):
+                                arguments = getattr(tool_call, "arguments", {})
+                                if not isinstance(arguments, Mapping):
+                                    arguments = {}
+                                audit_event = {
+                                    "event_type": (
+                                        "read_success" if event == "succeeded"
+                                        else "read_failure"
+                                    ),
+                                    "tool_call_id": getattr(tool_call, "id", None),
+                                    "artifact_id": arguments.get("artifact_id"),
+                                    "path": arguments.get("path", ""),
+                                    "offset": arguments.get("offset", 0),
+                                    "limit": arguments.get("limit", 100),
+                                    "max_bytes": arguments.get("max_bytes", 8192),
+                                }
+                            kwargs = {"expected_revision": state_revision}
+                            if audit_event is not None:
+                                kwargs["audit_event"] = audit_event
                             state = self.task_state_store.record_step_progress(
-                                task_id,
-                                step.step_id,
-                                event,
-                                expected_revision=state_revision,
+                                task_id, step.step_id, event, **kwargs
                             )
                             state_revision = state.revision
 
@@ -1626,14 +1804,47 @@ class ExecutionController:
                                 getattr(result, 'artifact_read_failures', ()) or ()
                             )
                         ],
+                        "artifact_read_events": [
+                            dict(item) for item in (
+                                getattr(result, "artifact_read_events", ()) or ()
+                            )
+                        ],
                     })
                     total_tool_calls += result.tool_calls
 
-                    # A model's final text alone is not execution evidence.
+                    if persisted:
+                        audit_state = self.task_state_store.load(task_id)
+                        audit_step = next(
+                            item for item in audit_state.steps
+                            if item["step_id"] == step.step_id
+                        )
+                        audit_evidence = audit_step.get("evidence")
+                        read_events = (
+                            audit_evidence.get("artifact_read_events")
+                            if isinstance(audit_evidence, Mapping)
+                            else None
+                        )
+                    else:
+                        read_events = [
+                            dict(item) for item in (
+                                getattr(result, "artifact_read_events", ()) or ()
+                            )
+                        ]
+
+                    failure_audit = _step_failure_audit(
+                        read_events, result.tool_calls_failed
+                    )
+                    step_record["artifact_read_events"] = list(
+                        failure_audit.get("events", [])
+                    )
+                    step_record["artifact_read_failure_audit"] = failure_audit
+
+                    # Keep raw failure counters unchanged. A read failure is
+                    # non-blocking only when a later same-artifact read succeeds.
                     step_ok = (
                         result.status == "model_completed"
                         and result.tool_calls_succeeded > 0
-                        and result.tool_calls_failed == 0
+                        and failure_audit["safe_to_complete"]
                         and bool(result.final_message)
                     )
                     if step_ok:
@@ -1660,6 +1871,10 @@ class ExecutionController:
                                             getattr(result, 'artifact_read_failures', ()) or ()
                                         )
                                     ],
+                                    "artifact_read_events": list(
+                                        failure_audit.get("events", [])
+                                    ),
+                                    "artifact_read_failure_audit": failure_audit,
                                 },
                                 final_message=result.final_message,
                                 tool_calls=result.tool_calls,
