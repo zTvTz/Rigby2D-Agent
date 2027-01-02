@@ -426,6 +426,7 @@ class ExecutionController:
         top_k: int = 8,
         max_rounds_per_step: int = 6,
         max_tool_calls_per_step: int = 12,
+        max_artifact_read_bytes_per_step: int = 16384,
         allow_project_edits: bool = False,
         allow_destructive_actions: bool = False,
         temperature: float | None = 0.1,
@@ -461,6 +462,7 @@ class ExecutionController:
             ("top_k", top_k),
             ("max_rounds_per_step", max_rounds_per_step),
             ("max_tool_calls_per_step", max_tool_calls_per_step),
+            ("max_artifact_read_bytes_per_step", max_artifact_read_bytes_per_step),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ExecutionControllerError(f"{name} must be a positive integer.")
@@ -484,6 +486,7 @@ class ExecutionController:
         self.top_k = top_k
         self.max_rounds_per_step = max_rounds_per_step
         self.max_tool_calls_per_step = max_tool_calls_per_step
+        self.max_artifact_read_bytes_per_step = max_artifact_read_bytes_per_step
         self.allow_project_edits = allow_project_edits
         self.allow_destructive_actions = allow_destructive_actions
         self.temperature = temperature
@@ -657,6 +660,7 @@ class ExecutionController:
         if self.tool_result_store is not None:
             options["tool_result_store"] = self.tool_result_store
             options["step_id"] = step_id
+            options["max_artifact_read_bytes"] = self.max_artifact_read_bytes_per_step
         if event_callback is not None:
             options["event_callback"] = event_callback
         if escalation_session is not None:

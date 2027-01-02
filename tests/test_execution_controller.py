@@ -202,6 +202,33 @@ def test_executes_plan_step_and_returns_needs_review():
     assert "acceptance_criteria" in report.to_dict()["task_definition"]
 
 
+def test_controller_passes_artifact_read_budget_to_loop(tmp_path):
+    configured_store = ToolResultStore(tmp_path / "configured")
+    instance, loops = controller(
+        tool_result_store=configured_store,
+        max_artifact_read_bytes_per_step=4096,
+    )
+    report = run(instance.run(make_task()))
+
+    assert report.execution_status == "execution_completed"
+    assert loops[0].options["max_artifact_read_bytes"] == 4096
+
+    default_store = ToolResultStore(tmp_path / "default")
+    default_instance, default_loops = controller(
+        tool_result_store=default_store,
+    )
+    default_report = run(default_instance.run(make_task()))
+
+    assert default_report.execution_status == "execution_completed"
+    assert default_loops[0].options["max_artifact_read_bytes"] == 16384
+
+
+def test_controller_rejects_invalid_artifact_read_budget():
+    for invalid in (True, False, 0, -1, 1.5, "4096", None):
+        with pytest.raises(ExecutionControllerError):
+            controller(max_artifact_read_bytes_per_step=invalid)
+
+
 def test_string_task_uses_task_understanding():
     instance, _ = controller()
     report = run(instance.run("Inspect the project."))
