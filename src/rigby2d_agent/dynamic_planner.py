@@ -16,6 +16,16 @@ class PlanningError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class VerificationCheck:
+    """A registered, bounded evidence check; not an acceptance verdict."""
+
+    check_id: str
+    check_type: str
+    acceptance_criterion_index: int
+    parameters: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class PlanStep:
     """One model-proposed unit of work."""
 
@@ -25,6 +35,7 @@ class PlanStep:
     expected_outputs: tuple[str, ...]
     verification_criteria: tuple[str, ...]
     risk_notes: tuple[str, ...]
+    verification_checks: tuple[VerificationCheck, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -34,6 +45,15 @@ class PlanStep:
             "expected_outputs": list(self.expected_outputs),
             "verification_criteria": list(self.verification_criteria),
             "risk_notes": list(self.risk_notes),
+            "verification_checks": [
+                {
+                    "check_id": item.check_id,
+                    "check_type": item.check_type,
+                    "acceptance_criterion_index": item.acceptance_criterion_index,
+                    "parameters": dict(item.parameters),
+                }
+                for item in self.verification_checks
+            ],
         }
 
 
@@ -64,6 +84,7 @@ class ExecutionPlan:
         value: Any,
         *,
         expected_goal: str,
+        expected_acceptance_criteria: tuple[str, ...] | None = None,
     ) -> "ExecutionPlan":
         """Strictly reconstruct and revalidate a persisted execution plan."""
         if not isinstance(value, dict):
@@ -108,6 +129,7 @@ class ExecutionPlan:
             revision=revision,
             expected_goal=expected_goal,
             is_replan=revision > 1,
+            expected_acceptance_criteria=expected_acceptance_criteria,
         )
 
 
@@ -133,7 +155,7 @@ Return exactly one raw JSON object. Do not use Markdown or code fences.
 
 The object must contain exactly these fields:
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "task_goal": "The goal from the task definition",
   "rationale": "Why this sequence is appropriate",
   "steps": [
@@ -143,7 +165,8 @@ The object must contain exactly these fields:
       "depends_on": [],
       "expected_outputs": ["Observable output"],
       "verification_criteria": ["How the output will be checked"],
-      "risk_notes": []
+      "risk_notes": [],
+      "verification_checks": []
     }
   ],
   "replan_rationale": ""
@@ -164,6 +187,13 @@ Rules:
 - Every step must have an objective, at least one expected output,
   and at least one verification criterion.
 - risk_notes may be an empty array.
+- verification_checks must be an array with at most 16 entries.
+- The only registered check_type is artifact_manifest_exists.
+- Every check must contain exactly check_id, check_type, acceptance_criterion_index, and parameters.
+- check_id must be unique within its step, start with a lowercase letter, and contain only lowercase letters, digits, underscores, or hyphens, with a maximum length of 48.
+- acceptance_criterion_index must refer to an existing task acceptance criterion, using zero-based indexing.
+- parameters must be an empty JSON object.
+- artifact_manifest_exists only describes the presence of evidence; it does not mean that an acceptance criterion has passed.
 - Keep steps specific enough to be independently executed and verified.
 - When multiple inspection objectives can be performed independently, put them
   in separate steps without dependencies between them.
@@ -320,6 +350,7 @@ def _validate_plan(
     revision: int,
     expected_goal: str,
     is_replan: bool,
+    expected_acceptance_criteria: tuple[str, ...] | None = None,
 ) -> ExecutionPlan:
     _require_exact_keys(
         payload,
@@ -333,13 +364,28 @@ def _validate_plan(
         "Plan",
     )
 
-    schema_version = _require_text(
+    source_schema = _require_text(
         payload["schema_version"], "schema_version"
     )
-    if schema_version != "1.0":
+    if source_schema not in {"1.0", "1.1"}:
         raise PlanningError(
-            f"Unsupported plan schema_version: {schema_version}"
+            f"Unsupported plan schema_version: {source_schema}"
         )
+
+    if expected_acceptance_criteria is not None:
+        if (
+            not isinstance(expected_acceptance_criteria, (tuple, list))
+            or any(
+                not isinstance(item, str) or not item.strip()
+                for item in expected_acceptance_criteria
+            )
+        ):
+            raise PlanningError(
+                "expected_acceptance_criteria is invalid"
+            )
+        acceptance_criteria = tuple(expected_acceptance_criteria)
+    else:
+        acceptance_criteria = None
 
     task_goal = _require_text(payload["task_goal"], "task_goal")
     if task_goal != expected_goal:
@@ -363,26 +409,27 @@ def _validate_plan(
     if not isinstance(raw_steps, list) or not 1 <= len(raw_steps) <= 64:
         raise PlanningError("steps must contain between 1 and 64 entries")
 
-    steps: list[PlanStep] = []
+    steps = []
     id_pattern = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+    supported_checks = {"artifact_manifest_exists"}
 
     for index, raw in enumerate(raw_steps):
         context = f"steps[{index}]"
         if not isinstance(raw, dict):
             raise PlanningError(f"{context} must be an object")
 
-        _require_exact_keys(
-            raw,
-            {
-                "step_id",
-                "objective",
-                "depends_on",
-                "expected_outputs",
-                "verification_criteria",
-                "risk_notes",
-            },
-            context,
-        )
+        expected_step_fields = {
+            "step_id",
+            "objective",
+            "depends_on",
+            "expected_outputs",
+            "verification_criteria",
+            "risk_notes",
+        }
+        if source_schema == "1.1":
+            expected_step_fields.add("verification_checks")
+
+        _require_exact_keys(raw, expected_step_fields, context)
 
         step_id = _require_text(raw["step_id"], f"{context}.step_id")
         if not id_pattern.fullmatch(step_id):
@@ -412,6 +459,98 @@ def _validate_plan(
             allow_empty=True,
         )
 
+        raw_checks = (
+            raw.get("verification_checks", [])
+            if source_schema == "1.1"
+            else []
+        )
+        if not isinstance(raw_checks, list) or len(raw_checks) > 16:
+            raise PlanningError(
+                f"{context}.verification_checks must contain "
+                "at most 16 entries"
+            )
+
+        checks = []
+        seen_check_ids = set()
+
+        for check_index, check in enumerate(raw_checks):
+            check_context = (
+                f"{context}.verification_checks[{check_index}]"
+            )
+            if not isinstance(check, dict):
+                raise PlanningError(
+                    f"{check_context} must be an object"
+                )
+
+            _require_exact_keys(
+                check,
+                {
+                    "check_id",
+                    "check_type",
+                    "acceptance_criterion_index",
+                    "parameters",
+                },
+                check_context,
+            )
+
+            check_id = _require_text(
+                check["check_id"], f"{check_context}.check_id"
+            )
+            if not id_pattern.fullmatch(check_id):
+                raise PlanningError(
+                    f"{check_context}.check_id has an invalid format"
+                )
+            if check_id in seen_check_ids:
+                raise PlanningError(
+                    f"{check_context}.check_id must be unique"
+                )
+            seen_check_ids.add(check_id)
+
+            check_type = _require_text(
+                check["check_type"], f"{check_context}.check_type"
+            )
+            if check_type not in supported_checks:
+                raise PlanningError(
+                    f"{check_context} has unsupported check_type: "
+                    f"{check_type}"
+                )
+
+            criterion_index = check["acceptance_criterion_index"]
+            if (
+                isinstance(criterion_index, bool)
+                or not isinstance(criterion_index, int)
+                or criterion_index < 0
+            ):
+                raise PlanningError(
+                    f"{check_context}.acceptance_criterion_index "
+                    "must be a non-negative integer"
+                )
+
+            if acceptance_criteria is None:
+                raise PlanningError(
+                    "Verification checks require task acceptance criteria"
+                )
+            if criterion_index >= len(acceptance_criteria):
+                raise PlanningError(
+                    f"{check_context}.acceptance_criterion_index "
+                    "is outside the task acceptance criteria"
+                )
+
+            parameters = check["parameters"]
+            if not isinstance(parameters, dict) or parameters:
+                raise PlanningError(
+                    f"{check_context}.parameters must be an empty object"
+                )
+
+            checks.append(
+                VerificationCheck(
+                    check_id=check_id,
+                    check_type=check_type,
+                    acceptance_criterion_index=criterion_index,
+                    parameters={},
+                )
+            )
+
         steps.append(
             PlanStep(
                 step_id=step_id,
@@ -420,6 +559,7 @@ def _validate_plan(
                 expected_outputs=expected_outputs,
                 verification_criteria=verification_criteria,
                 risk_notes=risk_notes,
+                verification_checks=tuple(checks),
             )
         )
 
@@ -427,7 +567,7 @@ def _validate_plan(
     _validate_dag(frozen_steps)
 
     return ExecutionPlan(
-        schema_version=schema_version,
+        schema_version="1.1",
         task_goal=task_goal,
         rationale=rationale,
         steps=frozen_steps,
@@ -647,6 +787,7 @@ class DynamicPlanner:
             revision=revision,
             expected_goal=task.goal,
             is_replan=is_replan,
+            expected_acceptance_criteria=task.acceptance_criteria,
         )
 
     async def plan(
@@ -756,7 +897,7 @@ class DynamicPlanner:
             allow_nan=False,
         )
 
-        return await self._request_plan(
+        revised_plan = await self._request_plan(
             user_content=user_content,
             task=task,
             revision=current_plan.revision + 1,
@@ -764,3 +905,42 @@ class DynamicPlanner:
             escalation_session=escalation_session,
             task_id=task_id,
         )
+
+        completed_ids = prompt_state.get("completed_step_ids", [])
+        if not isinstance(completed_ids, list):
+            raise PlanningError(
+                "completed_step_ids must be an array"
+            )
+        if (
+            any(not isinstance(item, str) or not item for item in completed_ids)
+            or len(completed_ids) != len(set(completed_ids))
+        ):
+            raise PlanningError(
+                "completed_step_ids contains invalid or duplicate IDs"
+            )
+
+        original_by_id = {
+            item.step_id: item for item in current_plan.steps
+        }
+        revised_by_id = {
+            item.step_id: item for item in revised_plan.steps
+        }
+
+        for completed_id in completed_ids:
+            original_step = original_by_id.get(completed_id)
+            revised_step = revised_by_id.get(completed_id)
+            # A completed ID absent from the current plan belongs to
+            # an earlier plan revision; there is no current definition
+            # to compare or preserve.
+            if original_step is None:
+                continue
+            if (
+                revised_step is None
+                or revised_step.to_dict() != original_step.to_dict()
+            ):
+                raise PlanningError(
+                    "Replan modified or removed completed step: "
+                    + completed_id
+                )
+
+        return revised_plan

@@ -557,3 +557,176 @@ def test_tool_capability_context_rejects_invalid_shapes():
             "truncated": False,
             "tools": [],
         }))
+
+def _schema_11_payload():
+    payload = make_payload()
+    payload["schema_version"] = "1.1"
+    for step in payload["steps"]:
+        step["verification_checks"] = []
+    return payload
+
+
+def test_schema_11_verification_check_is_serialized():
+    from rigby2d_agent.dynamic_planner import VerificationCheck
+
+    payload = _schema_11_payload()
+    payload["steps"][0]["verification_checks"] = [{
+        "check_id": "manifest_check",
+        "check_type": "artifact_manifest_exists",
+        "acceptance_criterion_index": 0,
+        "parameters": {},
+    }]
+    planner, _ = planner_for(payload)
+    result = run(planner.plan(make_task()))
+    check = result.steps[0].verification_checks[0]
+
+    assert isinstance(check, VerificationCheck)
+    assert check.check_type == "artifact_manifest_exists"
+    assert check.acceptance_criterion_index == 0
+    assert result.to_dict()["steps"][0]["verification_checks"][0] == {
+        "check_id": "manifest_check",
+        "check_type": "artifact_manifest_exists",
+        "acceptance_criterion_index": 0,
+        "parameters": {},
+    }
+
+
+@pytest.mark.parametrize(
+    "check_type",
+    ["unknown", "python_expression", "tool_call"],
+)
+def test_schema_11_rejects_unregistered_verification_check(check_type):
+    payload = _schema_11_payload()
+    payload["steps"][0]["verification_checks"] = [{
+        "check_id": "bad_check",
+        "check_type": check_type,
+        "acceptance_criterion_index": 0,
+        "parameters": {},
+    }]
+    planner, _ = planner_for(payload)
+    with pytest.raises(PlanningError, match="unsupported check_type"):
+        run(planner.plan(make_task()))
+
+
+def test_schema_11_rejects_out_of_range_acceptance_index():
+    payload = _schema_11_payload()
+    payload["steps"][0]["verification_checks"] = [{
+        "check_id": "bad_index",
+        "check_type": "artifact_manifest_exists",
+        "acceptance_criterion_index": 1,
+        "parameters": {},
+    }]
+    planner, _ = planner_for(payload)
+    with pytest.raises(PlanningError, match="outside"):
+        run(planner.plan(make_task()))
+
+
+def test_schema_11_rejects_nonempty_check_parameters():
+    payload = _schema_11_payload()
+    payload["steps"][0]["verification_checks"] = [{
+        "check_id": "bad_parameters",
+        "check_type": "artifact_manifest_exists",
+        "acceptance_criterion_index": 0,
+        "parameters": {"path": "anything"},
+    }]
+    planner, _ = planner_for(payload)
+    with pytest.raises(PlanningError, match="empty object"):
+        run(planner.plan(make_task()))
+
+
+def test_schema_11_rejects_extra_check_fields():
+    payload = _schema_11_payload()
+    payload["steps"][0]["verification_checks"] = [{
+        "check_id": "extra_field",
+        "check_type": "artifact_manifest_exists",
+        "acceptance_criterion_index": 0,
+        "parameters": {},
+        "execute": True,
+    }]
+    planner, _ = planner_for(payload)
+    with pytest.raises(PlanningError, match="unknown"):
+        run(planner.plan(make_task()))
+
+
+def test_schema_10_plan_migrates_to_schema_11():
+    payload = make_payload()
+    planner, _ = planner_for(payload)
+    result = run(planner.plan(make_task()))
+
+    assert result.schema_version == "1.1"
+    assert all(step.verification_checks == () for step in result.steps)
+    assert all(
+        step["verification_checks"] == []
+        for step in result.to_dict()["steps"]
+    )
+
+
+def test_persisted_schema_11_checks_validate_acceptance_index():
+    payload = _schema_11_payload()
+    payload["steps"][0]["verification_checks"] = [{
+        "check_id": "persisted_check",
+        "check_type": "artifact_manifest_exists",
+        "acceptance_criterion_index": 0,
+        "parameters": {},
+    }]
+    plan_data = dict(payload)
+    plan_data["revision"] = 1
+
+    restored = ExecutionPlan.from_dict(
+        plan_data,
+        expected_goal="Create a character animation.",
+        expected_acceptance_criteria=("Animation plays correctly.",),
+    )
+    assert restored.steps[0].verification_checks[0].acceptance_criterion_index == 0
+
+    with pytest.raises(PlanningError, match="outside"):
+        ExecutionPlan.from_dict(
+            plan_data,
+            expected_goal="Create a character animation.",
+            expected_acceptance_criteria=(),
+        )
+
+
+def test_replan_rejects_modification_of_completed_step():
+    first_payload = _schema_11_payload()
+    first_payload["steps"] = first_payload["steps"][:1]
+    planner, client = planner_for(first_payload)
+    original = run(planner.plan(make_task()))
+
+    revised_payload = _schema_11_payload()
+    revised_payload["steps"][0]["objective"] = (
+        "Replace the completed inspection objective."
+    )
+    revised_payload["replan_rationale"] = "Attempted completed-step change."
+    client.content = json.dumps(revised_payload)
+
+    with pytest.raises(PlanningError, match="completed step"):
+        run(planner.replan(
+            make_task(),
+            original,
+            "Continue after inspection.",
+            current_state={"completed_step_ids": ["inspect"]},
+        ))
+
+
+def test_replan_preserves_completed_step_unchanged():
+    first_payload = _schema_11_payload()
+    first_payload["steps"] = first_payload["steps"][:1]
+    planner, client = planner_for(first_payload)
+    original = run(planner.plan(make_task()))
+
+    revised_payload = _schema_11_payload()
+    revised_payload["steps"] = (
+        [original.steps[0].to_dict()] + revised_payload["steps"][1:]
+    )
+    revised_payload["replan_rationale"] = "Continue remaining work."
+    client.content = json.dumps(revised_payload)
+
+    revised = run(planner.replan(
+        make_task(),
+        original,
+        "Continue after inspection.",
+        current_state={"completed_step_ids": ["inspect"]},
+    ))
+    assert revised.steps[0].to_dict() == original.steps[0].to_dict()
+

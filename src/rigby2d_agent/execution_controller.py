@@ -1014,6 +1014,7 @@ class ExecutionController:
         plan = ExecutionPlan.from_dict(
             dict(plan_data),
             expected_goal=definition.goal,
+            expected_acceptance_criteria=definition.acceptance_criteria,
         )
 
         if plan.task_goal != definition.goal:

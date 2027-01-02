@@ -44,7 +44,7 @@ def make_step(step_id="inspect", depends_on=(), objective=None):
 
 def make_plan(steps=None, revision=1):
     return ExecutionPlan(
-        schema_version="1.0",
+        schema_version="1.1",
         task_goal="Inspect the project.",
         rationale="Inspect the requested project.",
         steps=tuple(steps or [make_step()]),
