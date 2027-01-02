@@ -486,7 +486,11 @@ def test_report_to_dict_returns_json_compatible_data():
 from rigby2d_agent.task_state import TaskStateStore
 
 
-def _make_interrupted_resume_task(tmp_path, artifact_manifests=None):
+def _make_interrupted_resume_task(
+    tmp_path,
+    artifact_manifests=None,
+    artifact_read_failure=False,
+):
     task = make_task()
     plan = make_plan([
         make_step("first"),
@@ -550,6 +554,23 @@ def _make_interrupted_resume_task(tmp_path, artifact_manifests=None):
     state = store.record_step_progress(
         task_id, "second", "started", expected_revision=state.revision,
     )
+
+    if artifact_read_failure:
+        state = store.record_step_progress(
+            task_id,
+            "second",
+            "failed",
+            expected_revision=state.revision,
+            audit_event={
+                "event_type": "read_failure",
+                "tool_call_id": "read-before-interruption",
+                "artifact_id": "artifact-before-interruption",
+                "path": "missing",
+                "offset": 0,
+                "limit": 100,
+                "max_bytes": 8192,
+            },
+        )
 
     state = store.recover_interrupted(task_id)
 
@@ -1746,3 +1767,153 @@ def test_artifact_read_event_resolution_is_ordered_and_fail_closed():
         assert _step_failure_audit([], invalid_counter)["safe_to_complete"] is False
 
     assert _summarize_artifact_read_events(None)["valid"] is False
+
+
+# V2.4.3-E: artifact read audit survives interruption and resume.
+
+class _ResumeArtifactReadLoop:
+    def __init__(self, options, artifact_id):
+        self.options = options
+        self.artifact_id = artifact_id
+
+    async def run(self, task, system_prompt):
+        callback = self.options["event_callback"]
+
+        class ToolCall:
+            name = "read_tool_result"
+            id = "read-after-interruption"
+
+            def __init__(self, artifact_id):
+                self.arguments = {
+                    "artifact_id": artifact_id,
+                    "path": "root",
+                    "offset": 0,
+                    "limit": 100,
+                    "max_bytes": 8192,
+                }
+
+        tool_call = ToolCall(self.artifact_id)
+        await callback("started", tool_call)
+        await callback("succeeded", tool_call)
+
+        return FakeResult(
+            status="model_completed",
+            final_message="Artifact read completed after recovery.",
+            tool_calls=1,
+            succeeded=1,
+            failed=0,
+        )
+
+
+def _resume_artifact_read_controller(store, artifact_id):
+    loops = []
+
+    def factory(**options):
+        loop = _ResumeArtifactReadLoop(options, artifact_id)
+        loops.append(loop)
+        return loop
+
+    instance, _ = controller(
+        factory=factory,
+        task_state_store=store,
+    )
+    return instance, loops
+
+
+def _prepare_artifact_read_resume(tmp_path):
+    _, _, store, task_id, state = _make_interrupted_resume_task(
+        tmp_path,
+        artifact_read_failure=True,
+    )
+    state = _authorize_resume(store, task_id, state)
+    return store, task_id, state
+
+
+def test_resume_resolves_pre_interruption_read_failure_for_same_artifact(tmp_path):
+    store, task_id, _ = _prepare_artifact_read_resume(tmp_path)
+
+    instance, loops = _resume_artifact_read_controller(
+        store,
+        "artifact-before-interruption",
+    )
+    report = run(instance.resume(task_id))
+
+    persisted = store.load(task_id)
+    second = next(
+        item for item in persisted.steps
+        if item["step_id"] == "second"
+    )
+    evidence = second["evidence"]
+    audit = evidence["artifact_read_failure_audit"]
+    events = evidence["artifact_read_events"]
+
+    assert report.execution_status == "execution_completed", report.errors
+    assert report.status == "needs_review"
+    assert second["status"] == "completed"
+
+    assert second["tool_calls"] == 2
+    assert second["tool_calls_failed"] == 1
+    assert second["tool_calls_succeeded"] == 1
+
+    assert [item["event_type"] for item in events] == [
+        "read_failure",
+        "read_success",
+    ]
+    assert [item["audit_sequence"] for item in events] == [1, 2]
+
+    assert audit["valid"] is True
+    assert audit["read_failure_count"] == 1
+    assert audit["resolved_count"] == 1
+    assert audit["unresolved_count"] == 0
+    assert audit["non_read_failures"] == 0
+    assert audit["safe_to_complete"] is True
+
+    assert len(loops) == 1
+    assert persisted.tool_calls == 3
+
+
+def test_resume_does_not_resolve_read_failure_with_different_artifact(tmp_path):
+    store, task_id, _ = _prepare_artifact_read_resume(tmp_path)
+
+    instance, loops = _resume_artifact_read_controller(
+        store,
+        "different-artifact",
+    )
+    report = run(instance.resume(task_id))
+
+    persisted = store.load(task_id)
+    second = next(
+        item for item in persisted.steps
+        if item["step_id"] == "second"
+    )
+    evidence = second["evidence"]
+    events = evidence["artifact_read_events"]
+
+    second_report = next(
+        item for item in report.steps
+        if item["step_id"] == "second"
+    )
+    audit = second_report["artifact_read_failure_audit"]
+
+    assert report.execution_status == "resume_step_failed"
+    assert report.status == "blocked"
+    assert second["status"] == "failed"
+
+    assert [item["event_type"] for item in events] == [
+        "read_failure",
+        "read_success",
+    ]
+    assert events[0]["artifact_id"] == "artifact-before-interruption"
+    assert events[1]["artifact_id"] == "different-artifact"
+    assert [item["audit_sequence"] for item in events] == [1, 2]
+
+    assert audit["valid"] is True
+    assert audit["read_failure_count"] == 1
+    assert audit["resolved_count"] == 0
+    assert audit["unresolved_count"] == 1
+    assert audit["safe_to_complete"] is False
+
+    assert second["tool_calls_failed"] == 1
+    assert second["tool_calls_succeeded"] == 1
+    assert len(loops) == 1
+
