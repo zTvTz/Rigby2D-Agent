@@ -1295,3 +1295,115 @@ async def test_artifact_read_audit_requires_contiguous_pages():
         for item in result.artifact_reads
     )
     assert result.artifact_read_failures == ()
+
+
+def test_artifact_read_pagination_rejects_inconsistent_page_evidence():
+    from rigby2d_agent.tool_execution_loop import ToolExecutionLoop
+
+    def record(
+        artifact="artifact-a",
+        path="items",
+        requested_offset=0,
+        requested_limit=1,
+        page_artifact=None,
+        page_path=None,
+        page_offset=None,
+        page_limit=None,
+        total=2,
+        returned=1,
+        has_more=True,
+        next_offset=1,
+    ):
+        return {
+            "artifact_id": artifact,
+            "path": path,
+            "offset": requested_offset,
+            "limit": requested_limit,
+            "max_bytes": 8192,
+            "stored_result": {
+                "artifact_id": (
+                    artifact if page_artifact is None else page_artifact
+                ),
+                "path": path if page_path is None else page_path,
+                "total": total,
+                "offset": (
+                    requested_offset if page_offset is None else page_offset
+                ),
+                "limit": (
+                    requested_limit if page_limit is None else page_limit
+                ),
+                "returned": returned,
+                "has_more": has_more,
+                "next_offset": next_offset,
+                "items": ["item"],
+            },
+        }
+
+    def snapshot(records):
+        loop = ToolExecutionLoop.__new__(ToolExecutionLoop)
+        loop._artifact_reads = records
+        return loop._artifact_reads_snapshot()
+
+    bad_single_pages = [
+        record(page_artifact="different-artifact"),
+        record(page_path="different-path"),
+        record(page_offset=1),
+        record(page_limit=2),
+        record(next_offset=True),
+        record(returned=2),
+        record(has_more=False, next_offset=1),
+        record(page_offset=None),
+    ]
+
+    for item in bad_single_pages:
+        result = snapshot([item])
+        assert result[0]["collection_complete"] is False, item
+
+    # Different totals must be evaluated in one collection, not split
+    # into independent groups that can each appear complete.
+    first = record(
+        requested_offset=0,
+        total=2,
+        returned=1,
+        has_more=True,
+        next_offset=1,
+    )
+    second = record(
+        requested_offset=1,
+        total=3,
+        returned=1,
+        has_more=True,
+        next_offset=2,
+    )
+
+    result = snapshot([first, second])
+    assert [item["collection_complete"] for item in result] == [
+        False, False
+    ]
+
+    # Boolean offsets must not crash sorting or pass integer validation.
+    malformed_offset = record(page_offset=True)
+    result = snapshot([malformed_offset])
+    assert result[0]["collection_complete"] is False
+
+    # A valid complete two-page collection remains accepted.
+    first = record(
+        requested_offset=0,
+        total=2,
+        returned=1,
+        has_more=True,
+        next_offset=1,
+    )
+    second = record(
+        requested_offset=1,
+        total=2,
+        returned=1,
+        has_more=False,
+        next_offset=None,
+    )
+
+    result = snapshot([first, second])
+    assert [item["collection_complete"] for item in result] == [
+        True, True
+    ]
+

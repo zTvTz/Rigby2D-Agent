@@ -293,26 +293,39 @@ class ToolExecutionLoop:
                 continue
 
             required = ("total", "offset", "returned", "has_more")
-            if all(key in stored for key in required):
+            present = [key in stored for key in required]
+
+            if all(present):
+                # Group all pages for the same artifact/path together.
+                # A changed total must invalidate the whole collection.
                 key = (
                     record.get("artifact_id"),
                     record.get("path"),
-                    stored.get("total"),
                 )
                 groups.setdefault(key, []).append(index)
                 record["collection_complete"] = False
+            elif any(present) or any(
+                key in stored for key in ("next_offset", "limit")
+            ):
+                # Partial pagination metadata is malformed evidence.
+                record["collection_complete"] = False
             else:
-                # A successful field read is not proof that an entire
-                # collection or task-level requirement has been verified.
+                # A successful non-array field read is not proof that an
+                # entire collection or task-level requirement was verified.
                 record["collection_complete"] = None
 
         for indexes in groups.values():
             pages = sorted(
                 (
-                    (records[index]["stored_result"], index)
+                    (records[index]["stored_result"], index, records[index])
                     for index in indexes
                 ),
-                key=lambda item: item[0].get("offset", -1),
+                key=lambda item: (
+                    item[0].get("offset")
+                    if isinstance(item[0].get("offset"), int)
+                    and not isinstance(item[0].get("offset"), bool)
+                    else -1
+                ),
             )
 
             first = pages[0][0]
@@ -324,20 +337,32 @@ class ToolExecutionLoop:
                 and total >= 0
             )
 
-            for page, _ in pages:
+            for page, _, record in pages:
                 offset = page.get("offset")
                 returned = page.get("returned")
                 has_more = page.get("has_more")
                 next_offset = page.get("next_offset")
+                requested_offset = record.get("offset")
+                requested_limit = record.get("limit")
 
                 if (
-                    not isinstance(offset, int)
+                    page.get("artifact_id") != record.get("artifact_id")
+                    or page.get("path") != record.get("path")
+                    or offset != requested_offset
+                    or page.get("limit") != requested_limit
+                    or not isinstance(offset, int)
                     or isinstance(offset, bool)
                     or not isinstance(returned, int)
                     or isinstance(returned, bool)
                     or returned < 0
+                    or not isinstance(requested_limit, int)
+                    or isinstance(requested_limit, bool)
+                    or not 1 <= requested_limit <= 100
+                    or returned > requested_limit
                     or offset != cursor
                     or page.get("total") != total
+                    or not isinstance(page.get("total"), int)
+                    or isinstance(page.get("total"), bool)
                     or not isinstance(has_more, bool)
                 ):
                     valid = False
@@ -346,15 +371,21 @@ class ToolExecutionLoop:
                 cursor = offset + returned
 
                 if has_more:
-                    if next_offset != cursor or cursor >= total:
+                    if (
+                        isinstance(next_offset, bool)
+                        or not isinstance(next_offset, int)
+                        or next_offset != cursor
+                        or cursor >= total
+                        or returned == 0
+                    ):
                         valid = False
                         break
-                elif cursor != total:
+                elif next_offset is not None or cursor != total:
                     valid = False
                     break
 
             complete = valid and cursor == total
-            for _, index in pages:
+            for _, index, _ in pages:
                 records[index]["collection_complete"] = complete
 
         return tuple(records)
