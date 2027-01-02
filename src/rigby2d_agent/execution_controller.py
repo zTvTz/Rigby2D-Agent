@@ -48,8 +48,15 @@ class NoToolsRetrievedError(ExecutionControllerError):
     """Raised when retrieval produces no executable tools."""
 
 
-def _build_step_verification(step, evidence):
-    """Build conservative criterion-level verification evidence."""
+def _build_step_verification(
+    step,
+    evidence,
+    *,
+    tool_result_store=None,
+    task_id=None,
+    step_id=None,
+):
+    """Build conservative criterion evidence and execute registered checks."""
     if not isinstance(evidence, Mapping):
         evidence = {}
 
@@ -59,13 +66,15 @@ def _build_step_verification(step, evidence):
     )
 
     manifests = evidence.get("artifact_manifests", [])
+    if not isinstance(manifests, (list, tuple)):
+        manifests = []
+
     artifact_ids = []
-    if isinstance(manifests, (list, tuple)):
-        for item in manifests:
-            if isinstance(item, Mapping):
-                artifact_id = item.get("artifact_id")
-                if isinstance(artifact_id, str) and artifact_id:
-                    artifact_ids.append(artifact_id)
+    for item in manifests:
+        if isinstance(item, Mapping):
+            artifact_id = item.get("artifact_id")
+            if isinstance(artifact_id, str) and artifact_id:
+                artifact_ids.append(artifact_id)
 
     succeeded = evidence.get("tool_calls_succeeded")
     if (
@@ -79,6 +88,91 @@ def _build_step_verification(step, evidence):
     event_count = (
         len(events) if isinstance(events, (list, tuple)) else None
     )
+
+    check_results = []
+    for check in getattr(step, "verification_checks", ()):
+        check_id = getattr(check, "check_id", None)
+        check_type = getattr(check, "check_type", None)
+        criterion_index = getattr(
+            check, "acceptance_criterion_index", None
+        )
+
+        result = {
+            "check_id": check_id,
+            "check_type": check_type,
+            "acceptance_criterion_index": criterion_index,
+            "status": "failed",
+            "reason": "The registered check could not be verified.",
+            "artifact_id": None,
+        }
+
+        if check_type != "artifact_manifest_exists":
+            result["reason"] = "Unsupported verification check."
+            check_results.append(result)
+            continue
+
+        if (
+            not isinstance(task_id, str)
+            or not task_id
+            or not isinstance(step_id, str)
+            or not step_id
+            or tool_result_store is None
+            or not callable(getattr(tool_result_store, "manifest", None))
+        ):
+            result["reason"] = (
+                "Task identity or manifest verification service is unavailable."
+            )
+            check_results.append(result)
+            continue
+
+        matching = [
+            item for item in manifests
+            if isinstance(item, Mapping)
+            and item.get("task_id") == task_id
+            and item.get("step_id") == step_id
+            and isinstance(item.get("artifact_id"), str)
+        ]
+
+        verified = None
+        errors = []
+        for candidate in matching:
+            artifact_id = candidate["artifact_id"]
+            try:
+                canonical = tool_result_store.manifest(
+                    task_id, artifact_id
+                )
+                if canonical != dict(candidate):
+                    errors.append(
+                        "Stored manifest metadata does not match recorded evidence."
+                    )
+                    continue
+                verified = artifact_id
+                break
+            except Exception as exc:
+                errors.append(
+                    "{}: {}".format(type(exc).__name__, exc)
+                )
+
+        if verified is not None:
+            result.update({
+                "status": "passed",
+                "reason": (
+                    "Manifest was reloaded and its result integrity "
+                    "metadata was verified for this task and step."
+                ),
+                "artifact_id": verified,
+            })
+        elif not matching:
+            result["reason"] = (
+                "No artifact manifest is recorded for this task and step."
+            )
+        else:
+            result["reason"] = (
+                "No matching manifest passed integrity verification: "
+                + "; ".join(errors[:3])
+            )
+
+        check_results.append(result)
 
     return {
         "status": "needs_review",
@@ -94,14 +188,22 @@ def _build_step_verification(step, evidence):
             }
             for criterion in criteria
         ],
+        "checks": check_results,
         "evidence_summary": {
             "tool_calls_succeeded": succeeded,
             "artifact_ids": artifact_ids[:32],
             "artifact_read_event_count": event_count,
+            "checks_passed": sum(
+                item["status"] == "passed" for item in check_results
+            ),
+            "checks_failed": sum(
+                item["status"] == "failed" for item in check_results
+            ),
         },
         "reason": (
-            "Execution evidence is recorded, but successful tool calls "
-            "do not independently prove the step criteria."
+            "Registered evidence checks are reported separately. "
+            "Passing an artifact manifest check does not prove a "
+            "natural-language acceptance criterion."
         ),
     }
 
@@ -1132,10 +1234,13 @@ class ExecutionController:
                     if isinstance(persisted_evidence, Mapping)
                     else None
                 )
-                if not isinstance(persisted_verification, Mapping):
-                    persisted_verification = _build_step_verification(
-                        step, persisted_evidence
-                    )
+                persisted_verification = _build_step_verification(
+                    step,
+                    persisted_evidence,
+                    tool_result_store=self.tool_result_store,
+                    task_id=task_id,
+                    step_id=step.step_id,
+                )
                 reports.append({
                     "step_id": step.step_id,
                     "objective": step.objective,
@@ -1396,6 +1501,9 @@ class ExecutionController:
                         ),
                         "artifact_read_events": persisted_events,
                     },
+                    tool_result_store=self.tool_result_store,
+                    task_id=task_id,
+                    step_id=step.step_id,
                 )
                 step_record["verification"] = step_verification
 
@@ -1989,6 +2097,9 @@ class ExecutionController:
                                 "events", []
                             ),
                         },
+                        tool_result_store=self.tool_result_store,
+                        task_id=task_id,
+                        step_id=step.step_id,
                     )
                     step_record["verification"] = step_verification
 

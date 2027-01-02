@@ -6,7 +6,9 @@ import pytest
 
 from rigby2d_agent.task_understanding import TaskDefinition
 from rigby2d_agent.tool_execution_loop import ToolResultPersistenceError
-from rigby2d_agent.dynamic_planner import ExecutionPlan, PlanStep
+from rigby2d_agent.dynamic_planner import ExecutionPlan, PlanStep, VerificationCheck
+from rigby2d_agent.tool_result_store import ToolResultStore
+from rigby2d_agent.execution_controller import _build_step_verification
 from rigby2d_agent.execution_controller import (
     ExecutionController,
     ExecutionControllerError,
@@ -2144,5 +2146,142 @@ def test_artifact_read_audit_rejects_malformed_event_content():
     root_event = event(1, "read_success")
     root_event["path"] = ""
     assert _summarize_artifact_read_events([root_event])["valid"] is True
+
+def test_artifact_manifest_check_reloads_and_verifies_matching_step(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="verify-task",
+        step_id="inspect",
+        tool_call_id="call_verify",
+        tool_name="inspect_project",
+        result={"ok": True},
+    )
+    step = PlanStep(
+        step_id="inspect",
+        objective="Inspect project.",
+        depends_on=(),
+        expected_outputs=("Inspection result",),
+        verification_criteria=("The project is inspected.",),
+        risk_notes=(),
+        verification_checks=(
+            VerificationCheck(
+                check_id="manifest_check",
+                check_type="artifact_manifest_exists",
+                acceptance_criterion_index=0,
+                parameters={},
+            ),
+        ),
+    )
+
+    verification = _build_step_verification(
+        step,
+        {
+            "tool_calls_succeeded": 1,
+            "artifact_manifests": [manifest],
+        },
+        tool_result_store=store,
+        task_id="verify-task",
+        step_id="inspect",
+    )
+
+    assert verification["status"] == "needs_review"
+    assert verification["checks"][0]["status"] == "passed"
+    assert verification["checks"][0]["artifact_id"] == manifest["artifact_id"]
+    assert verification["criteria"][0]["status"] == "needs_review"
+    assert verification["evidence_summary"]["checks_passed"] == 1
+
+
+def test_artifact_manifest_check_rejects_wrong_step_and_missing_store(tmp_path):
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="verify-task",
+        step_id="another-step",
+        tool_call_id="call_other",
+        tool_name="inspect_project",
+        result={"ok": True},
+    )
+    step = PlanStep(
+        step_id="inspect",
+        objective="Inspect project.",
+        depends_on=(),
+        expected_outputs=("Inspection result",),
+        verification_criteria=("The project is inspected.",),
+        risk_notes=(),
+        verification_checks=(
+            VerificationCheck(
+                check_id="manifest_check",
+                check_type="artifact_manifest_exists",
+                acceptance_criterion_index=0,
+                parameters={},
+            ),
+        ),
+    )
+
+    wrong_step = _build_step_verification(
+        step,
+        {"artifact_manifests": [manifest]},
+        tool_result_store=store,
+        task_id="verify-task",
+        step_id="inspect",
+    )
+    unavailable = _build_step_verification(
+        step,
+        {"artifact_manifests": [manifest]},
+        task_id="verify-task",
+        step_id="inspect",
+    )
+
+    assert wrong_step["checks"][0]["status"] == "failed"
+    assert "No artifact manifest" in wrong_step["checks"][0]["reason"]
+    assert unavailable["checks"][0]["status"] == "failed"
+    assert wrong_step["criteria"][0]["status"] == "needs_review"
+    assert unavailable["status"] == "needs_review"
+
+
+def test_artifact_manifest_check_rejects_corrupted_artifact(tmp_path):
+    import json
+
+    store = ToolResultStore(tmp_path)
+    manifest = store.put(
+        task_id="verify-task",
+        step_id="inspect",
+        tool_call_id="call_corrupt",
+        tool_name="inspect_project",
+        result={"ok": True},
+    )
+    artifact_path = (
+        tmp_path / "verify-task" / (manifest["artifact_id"] + ".json")
+    )
+    envelope = json.loads(artifact_path.read_text(encoding="utf-8"))
+    envelope["result"]["ok"] = False
+    artifact_path.write_text(json.dumps(envelope), encoding="utf-8")
+
+    step = PlanStep(
+        step_id="inspect",
+        objective="Inspect project.",
+        depends_on=(),
+        expected_outputs=("Inspection result",),
+        verification_criteria=("The project is inspected.",),
+        risk_notes=(),
+        verification_checks=(
+            VerificationCheck(
+                check_id="manifest_check",
+                check_type="artifact_manifest_exists",
+                acceptance_criterion_index=0,
+                parameters={},
+            ),
+        ),
+    )
+    verification = _build_step_verification(
+        step,
+        {"artifact_manifests": [manifest]},
+        tool_result_store=store,
+        task_id="verify-task",
+        step_id="inspect",
+    )
+
+    assert verification["checks"][0]["status"] == "failed"
+    assert "SHA-256" in verification["checks"][0]["reason"]
+    assert verification["status"] == "needs_review"
 
 
