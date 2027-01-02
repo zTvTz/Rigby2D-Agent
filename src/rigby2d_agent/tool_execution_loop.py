@@ -76,6 +76,8 @@ class ToolExecutionResult:
     tool_calls_failed: int
     finish_reason: str | None = None
     artifact_manifests: tuple[Mapping[str, Any], ...] = ()
+    artifact_reads: tuple[Mapping[str, Any], ...] = ()
+    artifact_read_failures: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def acceptance_required(self) -> bool:
@@ -166,6 +168,8 @@ class ToolExecutionLoop:
         self.tool_result_store = tool_result_store
         self.step_id = step_id
         self._artifact_manifests = []
+        self._artifact_reads = []
+        self._artifact_read_failures = []
 
         self.tools = tuple(
             ToolSpec(
@@ -241,6 +245,107 @@ class ToolExecutionLoop:
             "repeated_failure_blocked": repeated,
         }
 
+    def _record_artifact_read_failure(
+        self,
+        tool_call,
+        error,
+        *,
+        repeated: bool = False,
+    ) -> None:
+        arguments = tool_call.arguments
+        if not isinstance(arguments, Mapping):
+            arguments = {}
+
+        artifact_id = arguments.get("artifact_id")
+        self._artifact_read_failures.append({
+            "tool_call_id": tool_call.id,
+            "artifact_id": artifact_id if isinstance(artifact_id, str) else None,
+            "path": arguments.get("path", ""),
+            "offset": arguments.get("offset", 0),
+            "limit": arguments.get("limit", 100),
+            "max_bytes": arguments.get("max_bytes", 8192),
+            "error_type": type(error).__name__,
+            "error_message": str(error),
+            "repeated_failure_blocked": repeated,
+        })
+
+    def _artifact_reads_snapshot(self):
+        records = [dict(item) for item in self._artifact_reads]
+        groups = {}
+
+        for index, record in enumerate(records):
+            stored = record.get("stored_result")
+            if not isinstance(stored, Mapping):
+                record["collection_complete"] = None
+                continue
+
+            required = ("total", "offset", "returned", "has_more")
+            if all(key in stored for key in required):
+                key = (
+                    record.get("artifact_id"),
+                    record.get("path"),
+                    stored.get("total"),
+                )
+                groups.setdefault(key, []).append(index)
+                record["collection_complete"] = False
+            else:
+                # A successful field read is not proof that an entire
+                # collection or task-level requirement has been verified.
+                record["collection_complete"] = None
+
+        for indexes in groups.values():
+            pages = sorted(
+                (
+                    (records[index]["stored_result"], index)
+                    for index in indexes
+                ),
+                key=lambda item: item[0].get("offset", -1),
+            )
+
+            first = pages[0][0]
+            total = first.get("total")
+            cursor = 0
+            valid = (
+                isinstance(total, int)
+                and not isinstance(total, bool)
+                and total >= 0
+            )
+
+            for page, _ in pages:
+                offset = page.get("offset")
+                returned = page.get("returned")
+                has_more = page.get("has_more")
+                next_offset = page.get("next_offset")
+
+                if (
+                    not isinstance(offset, int)
+                    or isinstance(offset, bool)
+                    or not isinstance(returned, int)
+                    or isinstance(returned, bool)
+                    or returned < 0
+                    or offset != cursor
+                    or page.get("total") != total
+                    or not isinstance(has_more, bool)
+                ):
+                    valid = False
+                    break
+
+                cursor = offset + returned
+
+                if has_more:
+                    if next_offset != cursor or cursor >= total:
+                        valid = False
+                        break
+                elif cursor != total:
+                    valid = False
+                    break
+
+            complete = valid and cursor == total
+            for _, index in pages:
+                records[index]["collection_complete"] = complete
+
+        return tuple(records)
+
     def _result(
         self,
         status: str,
@@ -263,6 +368,10 @@ class ToolExecutionLoop:
             finish_reason=finish_reason,
             artifact_manifests=tuple(
                 dict(item) for item in self._artifact_manifests
+            ),
+            artifact_reads=self._artifact_reads_snapshot(),
+            artifact_read_failures=tuple(
+                dict(item) for item in self._artifact_read_failures
             ),
         )
 
@@ -308,6 +417,8 @@ class ToolExecutionLoop:
         ]
 
         self._artifact_manifests = []
+        self._artifact_reads = []
+        self._artifact_read_failures = []
         rounds = 0
         calls = 0
         succeeded = 0
@@ -656,6 +767,12 @@ class ToolExecutionLoop:
                 )
 
                 if fingerprint in failed_fingerprints:
+                    if tool_call.name == "read_tool_result":
+                        self._record_artifact_read_failure(
+                            tool_call,
+                            RuntimeError("Repeated read request was blocked."),
+                            repeated=True,
+                        )
                     failed += 1
                     if tool_call.name != "read_tool_result":
                         failed_non_read_calls += 1
@@ -692,16 +809,37 @@ class ToolExecutionLoop:
                             raise ToolExecutionError(
                                 "read_tool_result requires artifact_id."
                             )
+                        read_path = arguments.get("path", "")
+                        read_offset = arguments.get("offset", 0)
+                        read_limit = arguments.get("limit", 100)
+                        read_max_bytes = arguments.get("max_bytes", 8192)
+
+                        stored_result = self.tool_result_store.read(
+                            self.task_id,
+                            artifact_id,
+                            path=read_path,
+                            offset=read_offset,
+                            limit=read_limit,
+                            max_bytes=read_max_bytes,
+                        )
+
+                        self._artifact_reads.append({
+                            "tool_call_id": tool_call.id,
+                            "artifact_id": artifact_id,
+                            "path": read_path,
+                            "offset": read_offset,
+                            "limit": read_limit,
+                            "max_bytes": read_max_bytes,
+                            "stored_result": (
+                                dict(stored_result)
+                                if isinstance(stored_result, Mapping)
+                                else {"value": stored_result}
+                            ),
+                        })
+
                         payload = {
                             "ok": True,
-                            "stored_result": self.tool_result_store.read(
-                                self.task_id,
-                                artifact_id,
-                                path=arguments.get("path", ""),
-                                offset=arguments.get("offset", 0),
-                                limit=arguments.get("limit", 100),
-                                max_bytes=arguments.get("max_bytes", 8192),
-                            ),
+                            "stored_result": stored_result,
                         }
                     else:
                         self.validator.validate_call(tool_call)
@@ -818,6 +956,8 @@ class ToolExecutionLoop:
                     raise
 
                 except ToolPermissionError as exc:
+                    if tool_call.name == "read_tool_result":
+                        self._record_artifact_read_failure(tool_call, exc)
                     failed_fingerprints.add(fingerprint)
                     failed += 1
                     if tool_call.name != "read_tool_result":
@@ -831,6 +971,8 @@ class ToolExecutionLoop:
                     )
 
                 except ToolValidationError as exc:
+                    if tool_call.name == "read_tool_result":
+                        self._record_artifact_read_failure(tool_call, exc)
                     failed_fingerprints.add(fingerprint)
                     failed += 1
                     if tool_call.name != "read_tool_result":
@@ -848,6 +990,8 @@ class ToolExecutionLoop:
                     )
 
                 except Exception as exc:
+                    if tool_call.name == "read_tool_result":
+                        self._record_artifact_read_failure(tool_call, exc)
                     failed_fingerprints.add(fingerprint)
                     failed += 1
                     if tool_call.name != "read_tool_result":

@@ -1199,3 +1199,99 @@ async def test_truncated_summary_recovers_after_read_tool_failure():
     assert len(mcp.calls) == 1
     assert store.read_count == 2
     assert llm.requests[-1].tools == ()
+
+    assert len(result.artifact_read_failures) == 1
+    assert result.artifact_read_failures[0]["path"] == "structuredContent.content"
+    assert result.artifact_read_failures[0]["repeated_failure_blocked"] is False
+
+    assert len(result.artifact_reads) == 1
+    assert result.artifact_reads[0]["path"] == "structuredContent"
+    assert result.artifact_reads[0]["artifact_id"] == "a" * 64
+
+
+@pytest.mark.asyncio
+async def test_artifact_read_audit_requires_contiguous_pages():
+    class PaginatedStore:
+        def put(self, **kwargs):
+            return {
+                "artifact_id": "c" * 64,
+                "task_id": kwargs["task_id"],
+                "step_id": kwargs["step_id"],
+                "tool_call_id": kwargs["tool_call_id"],
+                "tool_name": kwargs["tool_name"],
+                "sha256": "d" * 64,
+                "size_bytes": 128,
+                "top_level_keys": ["items"],
+            }
+
+        def read(self, task_id, artifact_id, **kwargs):
+            offset = kwargs["offset"]
+            if offset == 0:
+                return {
+                    "artifact_id": artifact_id,
+                    "path": "items",
+                    "total": 2,
+                    "offset": 0,
+                    "limit": 1,
+                    "returned": 1,
+                    "next_offset": 1,
+                    "has_more": True,
+                    "items": ["first"],
+                }
+            return {
+                "artifact_id": artifact_id,
+                "path": "items",
+                "total": 2,
+                "offset": 1,
+                "limit": 1,
+                "returned": 1,
+                "next_offset": None,
+                "has_more": False,
+                "items": ["second"],
+            }
+
+    store = PaginatedStore()
+    first = ToolCall(
+        id="page_1",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": "c" * 64,
+            "path": "items",
+            "offset": 0,
+            "limit": 1,
+        },
+    )
+    second = ToolCall(
+        id="page_2",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": "c" * 64,
+            "path": "items",
+            "offset": 1,
+            "limit": 1,
+        },
+    )
+
+    llm = FakeLLM([
+        assistant_tool(call("inspect_once")),
+        assistant_tool(first),
+        assistant_tool(second),
+        assistant_final("Both pages were retrieved."),
+    ])
+    loop = ToolExecutionLoop(
+        llm,
+        FakeMCP(),
+        retrieval(),
+        task_id="pagination-audit-task",
+        step_id="inspect",
+        tool_result_store=store,
+    )
+
+    result = await loop.run("Read all items.", "Expert.")
+
+    assert len(result.artifact_reads) == 2
+    assert all(
+        item["collection_complete"] is True
+        for item in result.artifact_reads
+    )
+    assert result.artifact_read_failures == ()
