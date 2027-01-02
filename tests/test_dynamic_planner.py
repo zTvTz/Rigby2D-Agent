@@ -522,7 +522,7 @@ def test_replan_prompt_uses_compacted_state_and_bounded_feedback():
     payload = json.loads(client.requests[1].messages[1].content)
     state = payload["current_state"]
 
-    assert len(payload["execution_feedback"]) <= 4020
+    assert len(payload["execution_feedback"]) <= 1220
     assert payload["execution_feedback"].endswith("...[truncated]")
     assert state["completed_step_ids"] == [f"step_{i}" for i in range(11)]
     assert len(state["step_reports"]) == 3
@@ -531,3 +531,29 @@ def test_replan_prompt_uses_compacted_state_and_bounded_feedback():
         for report in state["step_reports"]
         for manifest in report.get("artifact_manifests", [])
     )
+
+
+def test_initial_plan_receives_bounded_tool_capability_context():
+    planner, client = planner_for()
+    capabilities = {
+        "total_available": 1,
+        "truncated": False,
+        "tools": [{
+            "name": "describe_rig",
+            "description": "Read the rig hierarchy and bone relationships.",
+        }],
+    }
+    run(planner.plan(make_task(), tool_capabilities=capabilities))
+    payload = json.loads(client.requests[0].messages[1].content)
+    assert payload["available_tool_capabilities"] == capabilities
+    assert client.requests[0].tools == ()
+
+
+def test_tool_capability_context_rejects_invalid_shapes():
+    planner, _ = planner_for()
+    with pytest.raises(PlanningError, match="invalid structure"):
+        run(planner.plan(make_task(), tool_capabilities={
+            "total_available": "one",
+            "truncated": False,
+            "tools": [],
+        }))

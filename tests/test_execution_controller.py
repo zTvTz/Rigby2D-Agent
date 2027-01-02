@@ -1547,3 +1547,36 @@ def test_tool_result_persistence_failure_blocks_task_without_replanning(tmp_path
 
     assert planner.replan_calls == []
     assert len(loops) == 1
+
+def test_initial_planner_receives_only_locally_authorized_tool_capabilities():
+    class CapabilityPlanner(FakePlanner):
+        def __init__(self):
+            super().__init__()
+            self.capabilities = None
+
+        async def plan(self, task, *, tool_capabilities=None):
+            self.capabilities = tool_capabilities
+            return self.initial
+
+    planner = CapabilityPlanner()
+    instance, _ = controller(planner=planner)
+    instance.mcp_runtime.tools.extend([
+        {
+            "name": "add_animation",
+            "description": "Create an animation.",
+            "inputSchema": {"type": "object"},
+        },
+        {
+            "name": "unrecognized_remote_tool",
+            "description": "Unrecognized capability.",
+            "inputSchema": {"type": "object"},
+        },
+    ])
+
+    report = run(instance.run(make_task()))
+    assert report.execution_status == "execution_completed"
+    assert planner.capabilities["total_available"] == 1
+    assert planner.capabilities["truncated"] is False
+    assert [item["name"] for item in planner.capabilities["tools"]] == [
+        "inspect_project"
+    ]

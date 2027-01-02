@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 
 import json
+import inspect
 import uuid
 from pathlib import Path
 from dataclasses import dataclass
@@ -258,6 +259,41 @@ class ExecutionController:
                 allow_destructive_actions=self.allow_destructive_actions,
             )
         ]
+
+    def _planning_tool_capabilities(self):
+        """Expose a bounded summary of locally authorized tool capabilities."""
+        tools = self._available_tools_for_retrieval()
+        return {
+            "total_available": len(tools),
+            "truncated": len(tools) > 24,
+            "tools": [
+                {
+                    "name": item.get("name", ""),
+                    "description": item.get("description", ""),
+                }
+                for item in tools[:24]
+                if isinstance(item.get("name"), str)
+            ],
+        }
+
+    @staticmethod
+    async def _invoke_planner(method, *args, **kwargs):
+        """Pass optional context only when supported by injected planners."""
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            kwargs = {}
+        else:
+            accepts_kwargs = any(
+                item.kind == inspect.Parameter.VAR_KEYWORD
+                for item in parameters.values()
+            )
+            if not accepts_kwargs:
+                kwargs = {
+                    key: value for key, value in kwargs.items()
+                    if key in parameters
+                }
+        return await method(*args, **kwargs)
 
     def _retrieval_query(self, task, step) -> str:
         # A descriptive query helps the current keyword/profile retriever.
@@ -1351,14 +1387,20 @@ class ExecutionController:
                         "task_id is required when TaskStateStore is enabled."
                     )
 
-            if escalation_session is None:
-                plan = await self.dynamic_planner.plan(definition)
-            else:
-                plan = await self.dynamic_planner.plan(
-                    definition,
-                    escalation_session=escalation_session,
-                    task_id=task_id,
-                )
+            planning_capabilities = self._planning_tool_capabilities()
+            planning_kwargs = {
+                'tool_capabilities': planning_capabilities,
+            }
+            if escalation_session is not None:
+                planning_kwargs.update({
+                    'escalation_session': escalation_session,
+                    'task_id': task_id,
+                })
+            plan = await self._invoke_planner(
+                self.dynamic_planner.plan,
+                definition,
+                **planning_kwargs,
+            )
             if not isinstance(plan, ExecutionPlan):
                 raise ExecutionControllerError(
                     "DynamicPlanner.plan did not return ExecutionPlan."
@@ -1750,39 +1792,48 @@ class ExecutionController:
                         errors, warnings,
                     )
 
+                observed = (
+                    step_record.get("error")
+                    or step_record.get("final_message")
+                    or "No diagnostic result was produced."
+                )
+                if not isinstance(observed, str):
+                    observed = str(observed)
+
                 feedback = (
-                    f"Step {step.step_id} failed. "
-                    f"Objective: {step.objective}. "
-                    f"Observed result: {step_record.get('error') or step_record.get('final_message')}. "
-                    "Do not assume the step succeeded. Propose a revised plan."
+                    f"Failed step: {step.step_id}. "
+                    f"Objective: {step.objective[:300]}. "
+                    f"Observed evidence: {observed[:600]}. "
+                    "Preserve completed work. Revise only blocked work. "
+                    "Do not claim unavailable evidence was obtained."
                 )
                 current_state = {
                     "completed_step_ids": sorted(completed),
                     "failed_step_id": step.step_id,
                     "failed_step_objective": step.objective,
-                    "step_reports": reports[-12:],
+                    "step_reports": reports[-3:],
                     "remaining_step_ids": [
                         item.step_id for item in plan.steps
                         if item.step_id not in completed
                     ],
                 }
                 try:
-                    if escalation_session is None:
-                        new_plan = await self.dynamic_planner.replan(
-                            definition,
-                            plan,
-                            feedback,
-                            current_state=current_state,
-                        )
-                    else:
-                        new_plan = await self.dynamic_planner.replan(
-                            definition,
-                            plan,
-                            feedback,
-                            current_state=current_state,
-                            escalation_session=escalation_session,
-                            task_id=task_id,
-                        )
+                    replan_kwargs = {
+                        'current_state': current_state,
+                        'tool_capabilities': self._planning_tool_capabilities(),
+                    }
+                    if escalation_session is not None:
+                        replan_kwargs.update({
+                            'escalation_session': escalation_session,
+                            'task_id': task_id,
+                        })
+                    new_plan = await self._invoke_planner(
+                        self.dynamic_planner.replan,
+                        definition,
+                        plan,
+                        feedback,
+                        **replan_kwargs,
+                    )
                 except Exception as exc:
                     errors.append(
                         f"Replanning failed: {type(exc).__name__}: {exc}"
