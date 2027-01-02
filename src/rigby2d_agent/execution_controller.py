@@ -1207,6 +1207,11 @@ class ExecutionController:
         for step in plan.steps:
             record = state_steps[step.step_id]
             if record["status"] == "completed":
+                latest_state = self.task_state_store.load(task_id)
+                record = next(
+                    item for item in latest_state.steps
+                    if item["step_id"] == step.step_id
+                )
                 completed.add(step.step_id)
                 persisted_evidence = record.get("evidence")
                 persisted_manifests = (
@@ -1241,6 +1246,20 @@ class ExecutionController:
                     task_id=task_id,
                     step_id=step.step_id,
                 )
+
+                latest_state = self.task_state_store.update_completed_step_verification(
+                    task_id,
+                    step.step_id,
+                    persisted_verification,
+                    expected_revision=latest_state.revision,
+                )
+                state = latest_state
+                record = next(
+                    item for item in latest_state.steps
+                    if item["step_id"] == step.step_id
+                )
+                persisted_evidence = record["evidence"]
+
                 reports.append({
                     "step_id": step.step_id,
                     "objective": step.objective,

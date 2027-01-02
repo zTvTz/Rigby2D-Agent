@@ -1019,6 +1019,89 @@ class TaskStateStore:
 
             return candidate
 
+    def update_completed_step_verification(
+        self,
+        task_id: str,
+        step_id: str,
+        verification: Mapping[str, Any],
+        *,
+        expected_revision: int,
+    ) -> TaskState:
+        """Update only verification evidence for an already completed step."""
+        if not isinstance(step_id, str) or not step_id.strip():
+            raise TaskStateError("step_id must be a non-empty string.")
+
+        if (
+            isinstance(expected_revision, bool)
+            or not isinstance(expected_revision, int)
+            or expected_revision < 0
+        ):
+            raise TaskStateError(
+                "expected_revision must be a non-negative integer."
+            )
+
+        if not isinstance(verification, Mapping):
+            raise TaskStateError("verification must be a mapping.")
+
+        verification_copy = _json_copy(
+            dict(verification),
+            "verification",
+        )
+
+        path = self._path(task_id)
+
+        with _lock_for(path):
+            if not path.is_file():
+                raise TaskStateError("Cannot update a missing task.")
+
+            current = self.load(task_id)
+
+            if current.revision != expected_revision:
+                raise TaskStateError(
+                    f"Stale state revision: expected {expected_revision}, "
+                    f"current {current.revision}."
+                )
+
+            if current.status != "executing":
+                raise TaskStateError(
+                    "Completed-step verification can only be updated "
+                    "while task status is executing."
+                )
+
+            data = current.to_dict()
+            item = next(
+                (
+                    step for step in data["steps"]
+                    if step["step_id"] == step_id
+                ),
+                None,
+            )
+
+            if item is None:
+                raise TaskStateError(f"Unknown step: {step_id}")
+
+            if item["status"] != "completed":
+                raise TaskStateError(
+                    "Verification updates require a completed step."
+                )
+
+            evidence = item.get("evidence")
+            if not isinstance(evidence, dict):
+                raise TaskStateError(
+                    "Completed step evidence must be a mapping."
+                )
+
+            evidence = dict(evidence)
+            evidence["step_verification"] = verification_copy
+            item["evidence"] = evidence
+
+            data["revision"] = current.revision + 1
+            data["updated_at"] = _now()
+
+            candidate = TaskState.from_dict(data)
+            self._write_atomic(path, candidate)
+            return candidate
+
     def record_step_progress(
         self,
         task_id: str,

@@ -615,9 +615,10 @@ def _make_interrupted_resume_task(
     tmp_path,
     artifact_manifests=None,
     artifact_read_failure=False,
+    plan=None,
 ):
     task = make_task()
-    plan = make_plan([
+    plan = plan or make_plan([
         make_step("first"),
         make_step("second", ("first",)),
     ])
@@ -2285,3 +2286,77 @@ def test_artifact_manifest_check_rejects_corrupted_artifact(tmp_path):
     assert verification["status"] == "needs_review"
 
 
+
+
+def test_resume_persists_rechecked_manifest_failure_for_completed_step(
+    tmp_path,
+):
+    task_id = "resume-controller-test"
+    artifact_store = ToolResultStore(tmp_path / "artifacts")
+
+    manifest = artifact_store.put(
+        task_id=task_id,
+        step_id="first",
+        tool_call_id="completed-first-call",
+        tool_name="inspect_project",
+        result={"valid": True},
+    )
+
+    first = PlanStep(
+        step_id="first",
+        objective="Inspect first stage.",
+        depends_on=(),
+        expected_outputs=("Inspection result",),
+        verification_criteria=("The first stage is inspected.",),
+        risk_notes=(),
+        verification_checks=(
+            VerificationCheck(
+                check_id="first_manifest",
+                check_type="artifact_manifest_exists",
+                acceptance_criterion_index=0,
+                parameters={},
+            ),
+        ),
+    )
+    plan = make_plan([
+        first,
+        make_step("second", ("first",)),
+    ])
+
+    _, _, store, task_id, state = _make_interrupted_resume_task(
+        tmp_path / "state",
+        artifact_manifests=[manifest],
+        plan=plan,
+    )
+    _authorize_resume(store, task_id, state)
+
+    artifact_path = (
+        tmp_path
+        / "artifacts"
+        / task_id
+        / (manifest["artifact_id"] + ".json")
+    )
+    artifact_path.unlink()
+
+    instance, loops = _resume_controller(store, FakeResult())
+    instance.tool_result_store = artifact_store
+
+    report = run(instance.resume(task_id))
+
+    persisted = store.load(task_id)
+    first_state = next(
+        item for item in persisted.steps
+        if item["step_id"] == "first"
+    )
+    first_report = next(
+        item for item in report.steps
+        if item["step_id"] == "first"
+    )
+
+    assert first_state["status"] == "completed"
+    assert first_report["status"] == "completed"
+    assert first_report["verification"]["checks"][0]["status"] == "failed"
+    assert first_state["evidence"]["step_verification"] == (
+        first_report["verification"]
+    )
+    assert len(loops) == 1

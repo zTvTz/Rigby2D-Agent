@@ -1183,3 +1183,135 @@ def test_artifact_read_audit_write_failure_keeps_counters_and_events_unchanged(
         )
 
     assert store.load("task-001") == before
+
+
+def _make_completed_executing_state(tmp_path):
+    store, _ = make_store(tmp_path)
+    state = store.transition_task("task-001", "planning")
+    state = store.transition_task("task-001", "executing")
+    state = store.transition_step(
+        "task-001", "inspect", "ready",
+        expected_revision=state.revision,
+    )
+    state = store.transition_step(
+        "task-001", "inspect", "running",
+        expected_revision=state.revision,
+    )
+    state = store.transition_step(
+        "task-001",
+        "inspect",
+        "completed",
+        evidence={
+            "tool_calls": 1,
+            "tool_calls_succeeded": 1,
+            "tool_calls_failed": 0,
+            "checkpoint": "original",
+        },
+        final_message="Inspection completed.",
+        tool_calls=1,
+        tool_calls_succeeded=1,
+        tool_calls_failed=0,
+        expected_revision=state.revision,
+    )
+    return store, state
+
+
+def test_completed_step_verification_update_preserves_other_evidence(tmp_path):
+    store, before = _make_completed_executing_state(tmp_path)
+    old_step = before.steps[0]
+    verification = {
+        "status": "needs_review",
+        "checks": [{"check_id": "manifest", "status": "failed"}],
+    }
+
+    updated = store.update_completed_step_verification(
+        "task-001",
+        "inspect",
+        verification,
+        expected_revision=before.revision,
+    )
+
+    step = updated.steps[0]
+    assert updated.revision == before.revision + 1
+    assert step["status"] == "completed"
+    assert step["tool_calls"] == old_step["tool_calls"]
+    assert step["tool_calls_succeeded"] == old_step["tool_calls_succeeded"]
+    assert step["tool_calls_failed"] == old_step["tool_calls_failed"]
+    assert step["final_message"] == old_step["final_message"]
+    assert step["evidence"]["checkpoint"] == "original"
+    assert step["evidence"]["step_verification"] == verification
+    assert store.load("task-001") == updated
+
+
+def test_completed_step_verification_update_rejects_noncompleted_step(tmp_path):
+    store, state = make_store(tmp_path)
+    state = store.transition_task("task-001", "planning")
+    state = store.transition_task("task-001", "executing")
+
+    with pytest.raises(TaskStateError, match="completed step"):
+        store.update_completed_step_verification(
+            "task-001",
+            "inspect",
+            {"status": "failed"},
+            expected_revision=state.revision,
+        )
+
+
+def test_completed_step_verification_update_rejects_stale_revision(tmp_path):
+    store, state = _make_completed_executing_state(tmp_path)
+    stale_revision = state.revision
+
+    store.transition_task(
+        "task-001",
+        "blocked",
+        expected_revision=state.revision,
+    )
+
+    with pytest.raises(TaskStateError, match="Stale state revision"):
+        store.update_completed_step_verification(
+            "task-001",
+            "inspect",
+            {"status": "failed"},
+            expected_revision=stale_revision,
+        )
+
+
+def test_completed_step_verification_update_rejects_non_json_data(tmp_path):
+    store, state = _make_completed_executing_state(tmp_path)
+
+    with pytest.raises(TaskStateError, match="JSON serializable"):
+        store.update_completed_step_verification(
+            "task-001",
+            "inspect",
+            {"invalid": object()},
+            expected_revision=state.revision,
+        )
+
+
+def test_completed_step_verification_atomic_failure_preserves_state(
+    tmp_path,
+    monkeypatch,
+):
+    store, state = _make_completed_executing_state(tmp_path)
+    path = store._path("task-001")
+    original_bytes = path.read_bytes()
+
+    def fail_replace(source, destination):
+        raise OSError("injected atomic replace failure")
+
+    # Exercise the real _write_atomic OSError handler.
+    monkeypatch.setattr(
+        "rigby2d_agent.task_state.os.replace",
+        fail_replace,
+    )
+
+    with pytest.raises(TaskStateError, match="Atomic state write failed"):
+        store.update_completed_step_verification(
+            "task-001",
+            "inspect",
+            {"status": "failed"},
+            expected_revision=state.revision,
+        )
+
+    assert path.read_bytes() == original_bytes
+    assert store.load("task-001") == state
