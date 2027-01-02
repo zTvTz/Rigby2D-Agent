@@ -920,6 +920,81 @@ async def test_read_tool_result_uses_local_store_without_mcp_call():
     assert "36" in read_message.content
 
 @pytest.mark.asyncio
+async def test_artifact_read_budget_rejects_large_read_and_allows_narrow_retry():
+    class FakeResultStore:
+        def put(self, **kwargs):
+            return {"artifact_id": kwargs["tool_call_id"]}
+
+        def read(self, task_id, artifact_id, **kwargs):
+            if kwargs.get("path") == "large":
+                return {"value": "X" * 500}
+            return {"value": "small-value"}
+
+    large_read = ToolCall(
+        id="large_read",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": "a" * 64,
+            "path": "large",
+        },
+    )
+    narrow_read = ToolCall(
+        id="narrow_read",
+        name="read_tool_result",
+        arguments={
+            "artifact_id": "a" * 64,
+            "path": "small",
+        },
+    )
+
+    llm = FakeLLM([
+        assistant_tool(large_read),
+        assistant_tool(narrow_read),
+        assistant_final("The required narrow field was retrieved."),
+    ])
+    mcp = FakeMCP()
+    loop = ToolExecutionLoop(
+        llm,
+        mcp,
+        retrieval(),
+        task_id="read-budget-test",
+        step_id="inspect",
+        tool_result_store=FakeResultStore(),
+        max_artifact_read_bytes=400,
+    )
+
+    result = await loop.run("Read the stored result.", "Expert.")
+
+    assert result.status == "model_completed"
+    assert result.tool_calls == 2
+    assert result.tool_calls_succeeded == 1
+    assert result.tool_calls_failed == 1
+    assert mcp.calls == []
+
+    assert len(result.artifact_reads) == 1
+    assert result.artifact_reads[0]["path"] == "small"
+    assert len(result.artifact_read_failures) == 1
+    assert result.artifact_read_failures[0]["path"] == "large"
+
+    assert [
+        item["event_type"] for item in result.artifact_read_events
+    ] == ["read_failure", "read_success"]
+    assert [
+        item["audit_sequence"] for item in result.artifact_read_events
+    ] == [1, 2]
+
+    read_messages = [
+        item for item in result.messages
+        if item.role == "tool" and item.name == "read_tool_result"
+    ]
+    assert len(read_messages) == 2
+    assert "byte budget exceeded" in read_messages[0].content
+    assert "small-value" in read_messages[1].content
+    assert "X" * 500 not in read_messages[0].content
+    assert loop._artifact_read_bytes <= 400
+
+
+@pytest.mark.asyncio
 async def test_read_tool_result_reads_local_store_without_mcp_call(tmp_path):
     from rigby2d_agent.tool_result_store import ToolResultStore
 

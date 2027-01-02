@@ -30,7 +30,10 @@ _RESULT_READ_TOOL = ToolSpec(
         "Read a previously stored MCP result by artifact_id. "
         "Use path to select only the fields needed; numeric path segments "
         "select array elements. Arrays are paginated with offset and limit. "
-        "Each read is bounded by max_bytes. When has_more is true, continue "
+        "Each read is bounded by max_bytes. All reads share a cumulative "
+        "per-step byte budget. If a read is rejected, narrow the path "
+        "or request a smaller page; no partial data is returned. "
+        "When has_more is true, continue "
         "from the returned next_offset. If an array item exceeds the byte "
         "budget, read its required nested fields using its numeric index. "
         "Do not treat partial reads as complete results. This does not "
@@ -107,6 +110,7 @@ class ToolExecutionLoop:
         escalation_before_accept: Callable[[ModelEscalationRequest, str], None] | None = None,
         tool_result_store: ToolResultStore | None = None,
         step_id: str | None = None,
+        max_artifact_read_bytes: int = 16384,
     ):
         if not callable(getattr(llm_client, "complete", None)):
             raise TypeError("llm_client must implement complete().")
@@ -135,12 +139,21 @@ class ToolExecutionLoop:
         if max_tool_calls <= 0:
             raise ValueError("max_tool_calls must be positive.")
 
+        if (
+            isinstance(max_artifact_read_bytes, bool)
+            or not isinstance(max_artifact_read_bytes, int)
+        ):
+            raise TypeError("max_artifact_read_bytes must be an integer.")
+        if max_artifact_read_bytes <= 0:
+            raise ValueError("max_artifact_read_bytes must be positive.")
+
         self.llm_client = llm_client
         self.mcp_runtime = mcp_runtime
         self.validator = ToolValidator(retrieval)
 
         self.max_rounds = max_rounds
         self.max_tool_calls = max_tool_calls
+        self.max_artifact_read_bytes = max_artifact_read_bytes
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
         self.allow_project_edits = allow_project_edits
@@ -172,6 +185,7 @@ class ToolExecutionLoop:
         self._artifact_reads = []
         self._artifact_read_failures = []
         self._artifact_read_events = []
+        self._artifact_read_bytes = 0
 
         self.tools = tuple(
             ToolSpec(
@@ -500,6 +514,7 @@ class ToolExecutionLoop:
         self._artifact_reads = []
         self._artifact_read_failures = []
         self._artifact_read_events = []
+        self._artifact_read_bytes = 0
         rounds = 0
         calls = 0
         succeeded = 0
@@ -904,6 +919,29 @@ class ToolExecutionLoop:
                             max_bytes=read_max_bytes,
                         )
 
+                        payload = {
+                            "ok": True,
+                            "stored_result": stored_result,
+                        }
+                        read_payload_bytes = len(
+                            self._serialize(payload).encode("utf-8")
+                        )
+                        remaining_bytes = (
+                            self.max_artifact_read_bytes
+                            - self._artifact_read_bytes
+                        )
+                        if read_payload_bytes > remaining_bytes:
+                            raise ToolExecutionError(
+                                "Step artifact-read byte budget exceeded: "
+                                "requested {} bytes; {} bytes remain. "
+                                "No data was returned. Narrow the field "
+                                "path or request a smaller page.".format(
+                                    read_payload_bytes,
+                                    remaining_bytes,
+                                )
+                            )
+                        self._artifact_read_bytes += read_payload_bytes
+
                         self._artifact_reads.append({
                             "tool_call_id": tool_call.id,
                             "artifact_id": artifact_id,
@@ -928,10 +966,6 @@ class ToolExecutionLoop:
                             "max_bytes": read_max_bytes,
                         })
 
-                        payload = {
-                            "ok": True,
-                            "stored_result": stored_result,
-                        }
                     else:
                         self.validator.validate_call(tool_call)
 
