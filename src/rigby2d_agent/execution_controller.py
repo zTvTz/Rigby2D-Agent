@@ -48,6 +48,64 @@ class NoToolsRetrievedError(ExecutionControllerError):
     """Raised when retrieval produces no executable tools."""
 
 
+def _build_step_verification(step, evidence):
+    """Build conservative criterion-level verification evidence."""
+    if not isinstance(evidence, Mapping):
+        evidence = {}
+
+    criteria = tuple(
+        item for item in getattr(step, "verification_criteria", ())
+        if isinstance(item, str) and item.strip()
+    )
+
+    manifests = evidence.get("artifact_manifests", [])
+    artifact_ids = []
+    if isinstance(manifests, (list, tuple)):
+        for item in manifests:
+            if isinstance(item, Mapping):
+                artifact_id = item.get("artifact_id")
+                if isinstance(artifact_id, str) and artifact_id:
+                    artifact_ids.append(artifact_id)
+
+    succeeded = evidence.get("tool_calls_succeeded")
+    if (
+        isinstance(succeeded, bool)
+        or not isinstance(succeeded, int)
+        or succeeded < 0
+    ):
+        succeeded = None
+
+    events = evidence.get("artifact_read_events", [])
+    event_count = (
+        len(events) if isinstance(events, (list, tuple)) else None
+    )
+
+    return {
+        "status": "needs_review",
+        "method": "evidence_inventory",
+        "criteria": [
+            {
+                "criterion": criterion,
+                "status": "needs_review",
+                "reason": (
+                    "No deterministic verifier is registered for this "
+                    "natural-language criterion."
+                ),
+            }
+            for criterion in criteria
+        ],
+        "evidence_summary": {
+            "tool_calls_succeeded": succeeded,
+            "artifact_ids": artifact_ids[:32],
+            "artifact_read_event_count": event_count,
+        },
+        "reason": (
+            "Execution evidence is recorded, but successful tool calls "
+            "do not independently prove the step criteria."
+        ),
+    }
+
+
 def _summarize_artifact_read_events(events):
     """Resolve failures only against later successes for the same artifact."""
     if not isinstance(events, list):
@@ -1068,11 +1126,21 @@ class ExecutionController:
                     if isinstance(persisted_evidence, Mapping)
                     else []
                 )
+                persisted_verification = (
+                    persisted_evidence.get("step_verification")
+                    if isinstance(persisted_evidence, Mapping)
+                    else None
+                )
+                if not isinstance(persisted_verification, Mapping):
+                    persisted_verification = _build_step_verification(
+                        step, persisted_evidence
+                    )
                 reports.append({
                     "step_id": step.step_id,
                     "objective": step.objective,
                     "plan_revision": plan.revision,
                     "status": "completed",
+                    "verification": dict(persisted_verification),
                     "tool_calls": record["tool_calls"],
                     "tool_calls_succeeded": record["tool_calls_succeeded"],
                     "tool_calls_failed": record["tool_calls_failed"],
@@ -1316,6 +1384,19 @@ class ExecutionController:
                 failure_audit = _step_failure_audit(
                     persisted_events, cumulative_failed
                 )
+                step_verification = _build_step_verification(
+                    step,
+                    {
+                        "tool_calls_succeeded": cumulative_succeeded,
+                        "artifact_manifests": (
+                            persisted_evidence.get("artifact_manifests", [])
+                            if isinstance(persisted_evidence, Mapping)
+                            else []
+                        ),
+                        "artifact_read_events": persisted_events,
+                    },
+                )
+                step_record["verification"] = step_verification
 
                 step_record.update({
                     "status": result.status,
@@ -1370,6 +1451,7 @@ class ExecutionController:
                         ],
                         "artifact_read_events": list(failure_audit.get("events", [])),
                         "artifact_read_failure_audit": failure_audit,
+                        "step_verification": step_verification,
                     }
                     latest = self.task_state_store.transition_step(
                         task_id,
@@ -1895,6 +1977,19 @@ class ExecutionController:
                         failure_audit.get("events", [])
                     )
                     step_record["artifact_read_failure_audit"] = failure_audit
+                    step_verification = _build_step_verification(
+                        step,
+                        {
+                            "tool_calls_succeeded": result.tool_calls_succeeded,
+                            "artifact_manifests": (
+                                getattr(result, "artifact_manifests", ()) or ()
+                            ),
+                            "artifact_read_events": failure_audit.get(
+                                "events", []
+                            ),
+                        },
+                    )
+                    step_record["verification"] = step_verification
 
                     # Keep raw failure counters unchanged. A read failure is
                     # non-blocking only when a later same-artifact read succeeds.
@@ -1932,6 +2027,7 @@ class ExecutionController:
                                         failure_audit.get("events", [])
                                     ),
                                     "artifact_read_failure_audit": failure_audit,
+                                    "step_verification": step_verification,
                                 },
                                 final_message=result.final_message,
                                 tool_calls=result.tool_calls,

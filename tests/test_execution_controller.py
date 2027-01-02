@@ -535,6 +535,59 @@ def test_explicit_task_verification_failure_blocks_and_persists_resume(
     assert len(loops) == 1
 
 
+def test_step_verification_is_recorded_and_persisted(tmp_path):
+    store = TaskStateStore(tmp_path / "state")
+    instance, _ = controller(task_state_store=store)
+
+    report = run(instance.run(
+        make_task(),
+        task_id="step-verification-run",
+    ))
+
+    verification = report.steps[0]["verification"]
+    persisted = store.load("step-verification-run")
+    evidence = persisted.steps[0]["evidence"]
+
+    assert verification["status"] == "needs_review"
+    assert verification["method"] == "evidence_inventory"
+    assert verification["criteria"][0]["criterion"] == (
+        "Tool evidence is present."
+    )
+    assert verification["criteria"][0]["status"] == "needs_review"
+    assert verification["evidence_summary"]["tool_calls_succeeded"] == 1
+    assert evidence["step_verification"] == verification
+
+
+def test_resume_records_step_verification_without_replaying_completed_step(
+    tmp_path,
+):
+    task, plan, store, task_id, state = _make_interrupted_resume_task(
+        tmp_path
+    )
+    state = _authorize_resume(store, task_id, state)
+
+    instance, loops = _resume_controller(store, FakeResult())
+    report = run(instance.resume(task_id))
+
+    persisted = store.load(task_id)
+    first_report = next(
+        item for item in report.steps if item["step_id"] == "first"
+    )
+    second_report = next(
+        item for item in report.steps if item["step_id"] == "second"
+    )
+    second_state = next(
+        item for item in persisted.steps if item["step_id"] == "second"
+    )
+
+    assert first_report["verification"]["status"] == "needs_review"
+    assert second_report["verification"]["status"] == "needs_review"
+    assert second_state["evidence"]["step_verification"] == (
+        second_report["verification"]
+    )
+    assert len(loops) == 1
+
+
 def test_invalid_constructor_limits_are_rejected():
     with pytest.raises(ExecutionControllerError):
         controller(max_steps=0)
