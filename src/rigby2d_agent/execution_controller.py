@@ -892,6 +892,16 @@ class ExecutionController:
                     if isinstance(persisted_evidence, Mapping)
                     else []
                 )
+                persisted_reads = (
+                    persisted_evidence.get("artifact_reads", [])
+                    if isinstance(persisted_evidence, Mapping)
+                    else []
+                )
+                persisted_read_failures = (
+                    persisted_evidence.get("artifact_read_failures", [])
+                    if isinstance(persisted_evidence, Mapping)
+                    else []
+                )
                 reports.append({
                     "step_id": step.step_id,
                     "objective": step.objective,
@@ -903,6 +913,8 @@ class ExecutionController:
                     "final_message": record["final_message"],
                     "evidence": record["evidence"],
                     "artifact_manifests": list(persisted_manifests),
+                    "artifact_reads": list(persisted_reads),
+                    "artifact_read_failures": list(persisted_read_failures),
                 })
 
         errors = []
@@ -1120,6 +1132,16 @@ class ExecutionController:
                         dict(item)
                         for item in (getattr(result, "artifact_manifests", ()) or ())
                     ],
+                    "artifact_reads": [
+                        dict(item)
+                        for item in (getattr(result, "artifact_reads", ()) or ())
+                    ],
+                    "artifact_read_failures": [
+                        dict(item)
+                        for item in (
+                            getattr(result, "artifact_read_failures", ()) or ()
+                        )
+                    ],
                 })
 
                 step_ok = (
@@ -1137,6 +1159,16 @@ class ExecutionController:
                         "artifact_manifests": [
                             dict(item)
                             for item in (getattr(result, "artifact_manifests", ()) or ())
+                        ],
+                        "artifact_reads": [
+                            dict(item)
+                            for item in (getattr(result, "artifact_reads", ()) or ())
+                        ],
+                        "artifact_read_failures": [
+                            dict(item)
+                            for item in (
+                                getattr(result, "artifact_read_failures", ()) or ()
+                            )
                         ],
                     }
                     latest = self.task_state_store.transition_step(
@@ -1585,6 +1617,15 @@ class ExecutionController:
                         "artifact_manifests": [
                             dict(item) for item in (getattr(result, 'artifact_manifests', ()) or ())
                         ],
+                        "artifact_reads": [
+                            dict(item) for item in (getattr(result, 'artifact_reads', ()) or ())
+                        ],
+                        "artifact_read_failures": [
+                            dict(item)
+                            for item in (
+                                getattr(result, 'artifact_read_failures', ()) or ()
+                            )
+                        ],
                     })
                     total_tool_calls += result.tool_calls
 
@@ -1608,6 +1649,16 @@ class ExecutionController:
                                     "artifact_manifests": [
                                         dict(item)
                                         for item in (getattr(result, 'artifact_manifests', ()) or ())
+                                    ],
+                                    "artifact_reads": [
+                                        dict(item)
+                                        for item in (getattr(result, 'artifact_reads', ()) or ())
+                                    ],
+                                    "artifact_read_failures": [
+                                        dict(item)
+                                        for item in (
+                                            getattr(result, 'artifact_read_failures', ()) or ()
+                                        )
                                     ],
                                 },
                                 final_message=result.final_message,

@@ -1580,3 +1580,91 @@ def test_initial_planner_receives_only_locally_authorized_tool_capabilities():
     assert [item["name"] for item in planner.capabilities["tools"]] == [
         "inspect_project"
     ]
+
+
+def test_artifact_read_audit_is_reported_and_persisted(tmp_path):
+    reads = ({
+        "tool_call_id": "read-success-1",
+        "artifact_id": "artifact-normal",
+        "path": "structuredContent",
+        "offset": 0,
+        "collection_complete": None,
+    },)
+    failures = ({
+        "tool_call_id": "read-failure-1",
+        "artifact_id": "artifact-normal",
+        "path": "structuredContent.content",
+        "error_type": "KeyError",
+        "error_message": "field not found",
+        "repeated_failure_blocked": False,
+    },)
+
+    result = FakeResult()
+    result.artifact_reads = reads
+    result.artifact_read_failures = failures
+
+    store = TaskStateStore(tmp_path)
+    instance, _ = controller(
+        result=result,
+        task_state_store=store,
+    )
+    report = run(
+        instance.run(make_task(), task_id="artifact-audit-normal")
+    )
+
+    persisted = store.load("artifact-audit-normal")
+    step = next(
+        item for item in persisted.steps
+        if item["step_id"] == "inspect"
+    )
+
+    assert report.steps[0]["artifact_reads"] == list(reads)
+    assert report.steps[0]["artifact_read_failures"] == list(failures)
+    assert step["evidence"]["artifact_reads"] == list(reads)
+    assert step["evidence"]["artifact_read_failures"] == list(failures)
+
+
+def test_resume_artifact_read_audit_is_reported_and_persisted(tmp_path):
+    reads = ({
+        "tool_call_id": "resume-read-success",
+        "artifact_id": "artifact-resume",
+        "path": "structuredContent",
+        "offset": 0,
+        "collection_complete": None,
+    },)
+    failures = ({
+        "tool_call_id": "resume-read-failure",
+        "artifact_id": "artifact-resume",
+        "path": "structuredContent.content",
+        "error_type": "KeyError",
+        "error_message": "field not found",
+        "repeated_failure_blocked": False,
+    },)
+
+    task, plan, store, task_id, state = (
+        _make_interrupted_resume_task(tmp_path)
+    )
+    state = _authorize_resume(store, task_id, state)
+
+    result = FakeResult()
+    result.artifact_reads = reads
+    result.artifact_read_failures = failures
+
+    instance, loops = _resume_controller(store, result)
+    report = run(instance.resume(task_id))
+
+    persisted = store.load(task_id)
+    second = next(
+        item for item in persisted.steps
+        if item["step_id"] == "second"
+    )
+    second_report = next(
+        item for item in report.steps
+        if item["step_id"] == "second"
+    )
+
+    assert second_report["artifact_reads"] == list(reads)
+    assert second_report["artifact_read_failures"] == list(failures)
+    assert second["evidence"]["artifact_reads"] == list(reads)
+    assert second["evidence"]["artifact_read_failures"] == list(failures)
+    assert len(loops) == 1
