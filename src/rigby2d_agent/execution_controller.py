@@ -667,6 +667,59 @@ class ExecutionController:
         return self.execution_loop_factory(**options)
 
     @staticmethod
+    def _completed_step_context(plan, step, reports):
+        """Return completed reports for the current step's dependency closure."""
+        steps_by_id = {
+            item.step_id: item
+            for item in plan.steps
+        }
+
+        required = set()
+        pending = list(step.depends_on)
+
+        while pending:
+            dependency_id = pending.pop()
+            if dependency_id in required:
+                continue
+
+            dependency = steps_by_id.get(dependency_id)
+            if dependency is None:
+                raise ExecutionControllerError(
+                    "A plan dependency is missing while building step context."
+                )
+
+            required.add(dependency_id)
+            pending.extend(dependency.depends_on)
+
+        reports_by_id = {
+            item.get("step_id"): item
+            for item in reports
+            if isinstance(item, Mapping)
+            and item.get("status") == "completed"
+        }
+
+        # Preserve plan order and the original evidence references.
+        # Unrelated completed steps remain in persistent storage and can
+        # still be retrieved later through read_tool_result.
+        return [
+            {
+                "step_id": candidate.step_id,
+                "objective": reports_by_id[candidate.step_id].get(
+                    "objective", candidate.objective
+                ),
+                "final_message": reports_by_id[candidate.step_id].get(
+                    "final_message", ""
+                ),
+                "artifact_manifests": reports_by_id[candidate.step_id].get(
+                    "artifact_manifests", []
+                ),
+            }
+            for candidate in plan.steps
+            if candidate.step_id in required
+            and candidate.step_id in reports_by_id
+        ]
+
+    @staticmethod
     def _step_prompt(task, plan, step, completed_reports):
         context = {
             "task": task.to_dict(),
@@ -678,7 +731,9 @@ class ExecutionController:
             "Execute only the current plan step using the supplied tools. "
             "Do not claim an operation succeeded unless a tool result supports it. "
             "Do not invent tool names or parameters. If blocked, explain the blocker. "
-            "Previously completed steps may include artifact_manifests. "
+            "The completed_steps context contains only completed direct "
+            "and transitive dependencies of the current step. "
+            "Unrelated completed steps are intentionally omitted. "
             "When saved data is needed, call read_tool_result with the corresponding "
             "artifact_id and a specific field path. Paginate arrays instead of "
             "requesting the entire result. Do not repeat an MCP operation merely "
@@ -1427,16 +1482,9 @@ class ExecutionController:
                     step_id=step.step_id,
                 )
 
-                completed_context = [
-                    {
-                        "step_id": item["step_id"],
-                        "objective": item["objective"],
-                        "final_message": item["final_message"],
-                        "artifact_manifests": item.get("artifact_manifests", []),
-                    }
-                    for item in reports
-                    if item["status"] == "completed"
-                ]
+                completed_context = self._completed_step_context(
+                    plan, step, reports
+                )
 
                 system_prompt = self._step_prompt(
                     definition,
@@ -2035,16 +2083,9 @@ class ExecutionController:
                                escalation_before_accept=escalation_before_accept,
                         step_id=step.step_id,
                     )
-                    completed_context = [
-                        {
-                            "step_id": item["step_id"],
-                            "objective": item["objective"],
-                            "final_message": item["final_message"],
-                            "artifact_manifests": item.get("artifact_manifests", []),
-                        }
-                        for item in reports
-                        if item["status"] == "completed"
-                    ]
+                    completed_context = self._completed_step_context(
+                        plan, step, reports
+                    )
                     system_prompt = self._step_prompt(
                         definition, plan, step, completed_context
                     )

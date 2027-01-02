@@ -236,6 +236,56 @@ def test_dependency_order_is_respected():
     assert len(loops) == 2
 
 
+def test_completed_context_contains_only_transitive_dependencies():
+    plan = make_plan([
+        make_step("unrelated"),
+        make_step("base"),
+        make_step("middle", ("base",)),
+        make_step("target", ("middle",)),
+    ])
+    instance, _ = controller(plan=plan)
+
+    reports = [
+        {
+            "step_id": "unrelated",
+            "objective": "Unrelated objective",
+            "status": "completed",
+            "final_message": "UNRELATED_CONTEXT_SENTINEL",
+            "artifact_manifests": [],
+        },
+        {
+            "step_id": "base",
+            "objective": "Base objective",
+            "status": "completed",
+            "final_message": "Base result",
+            "artifact_manifests": [
+                {"artifact_id": "base-artifact"}
+            ],
+        },
+        {
+            "step_id": "middle",
+            "objective": "Middle objective",
+            "status": "completed",
+            "final_message": "Middle result",
+            "artifact_manifests": [],
+        },
+    ]
+
+    context = instance._completed_step_context(
+        plan, plan.steps[3], reports
+    )
+
+    assert [item["step_id"] for item in context] == ["base", "middle"]
+    assert context[0]["final_message"] == "Base result"
+    assert context[0]["artifact_manifests"] == [
+        {"artifact_id": "base-artifact"}
+    ]
+    assert all(
+        "UNRELATED_CONTEXT_SENTINEL" not in str(item)
+        for item in context
+    )
+
+
 def test_completed_step_manifests_are_passed_to_next_step():
     plan = make_plan([
         make_step("first"),
